@@ -29,7 +29,7 @@ apps/<app>/patches/       our changes in behaviour, applied in order to the clea
 apps/<app>/PATCHES.md     what each patch does, why, and when it can be dropped
 assets/                   BoxPower's mark (tab icon, and the pixels patches draw in place of upstream artwork)
 tools/editors.py          checkout, prepare, scan, build, install
-.github/workflows/        build on every PR, release on a tag, weekly upstream sync
+.github/workflows/        build on every PR, release on a tag, monthly upstream sync
 ```
 
 ## How the customisation stays pullable
