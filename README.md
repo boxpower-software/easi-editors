@@ -82,7 +82,7 @@ Add the patch's line to `apps/<app>/PATCHES.md`, then open a PR. CI builds the a
 
 ## Update from upstream
 
-`sync.yml` checks every Monday for a newer upstream release. For each app it finds one for, it opens a PR that bumps `app.toml`'s `tag` and resets `build` to 1. For that PR:
+`sync.yml` checks for newer upstream releases on the 1st of each month, and whenever you run it from the Actions tab (**sync** › **Run workflow**, optionally for one app). It never merges or releases anything itself. For each app it finds one for, it opens a PR that bumps `app.toml`'s `tag` and resets `build` to 1. For that PR:
 
 - **CI is green:** merge it, then tag the release (below).
 - **A patch no longer applies:** check out the PR branch, run `checkout`, redo the change, save it with `new-patch`, and push.
