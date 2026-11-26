@@ -29,7 +29,21 @@ jobs:
           workspaces: "work/${{ inputs.app }}/src -> ../target"
           cache-on-failure: true
       - name: Build, test and check the brand
-        run: python3 tools/editors.py build ${{ inputs.app }}
+        run: |
+          set -o pipefail
+          python3 tools/editors.py build ${{ inputs.app }} 2>&1 | tee build.log
+      # The failing lines as an annotation: shown on the PR's checks, and readable from
+      # the API without signing in (job logs aren't).
+      - name: Report why the build failed
+        if: failure()
+        run: |
+          lines=$(grep -nE "error(\[|:)|FAILED|panicked|failures:|brand gate|^\s+[0-9]+× |test result|could not|No such file" build.log | tail -60)
+          [ -n "$lines" ] || lines=$(tail -40 build.log)
+          {
+            echo "## ${{ inputs.app }} failed"; echo '```'; echo "$lines"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          msg=$(printf '%s' "$lines" | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=${{ inputs.app }} build failed::$msg"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.app }}

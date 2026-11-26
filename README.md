@@ -97,7 +97,7 @@ You can also run the sync by hand from the Actions tab.
 git tag cadcraft-v0.20.1-easi.1 && git push origin cadcraft-v0.20.1-easi.1
 ```
 
-The tag must match `app.toml` (`tag` and `build`). `release.yml` builds the app, then publishes `easi-cad-web-0.20.1-easi.1.zip` and its `.sha256` as a GitHub Release. `-easi.0` releases are marked as pre-releases, for trials. Then, in EASI's `scripts/fetch-editors.mjs`, bump that app's `build` and `sha256`.
+Push **one tag at a time**: GitHub starts no workflow for any tag when more than three are pushed at once. The tag must match `app.toml` (`tag` and `build`). `release.yml` builds the app, then publishes `easi-cad-web-0.20.1-easi.1.zip` and its `.sha256` as a GitHub Release. `-easi.0` releases are marked as pre-releases, for trials. Then, in EASI's `scripts/fetch-editors.mjs`, bump that app's `build` and `sha256`.
 
 ## Licences
 
