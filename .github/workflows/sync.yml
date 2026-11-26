@@ -1,0 +1,44 @@
+# Weekly: for each app whose upstream has a newer release tag, open a PR that bumps it.
+# build.yml then shows whether our patches still apply, the tests pass and the brand
+# gate is clean. See README.md, "Update from upstream".
+name: sync
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Open a PR per new upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "easi-editors sync"
+          git config user.email "easi-editors-sync@users.noreply.github.com"
+          git fetch -q origin main
+          for toml in apps/*/app.toml; do
+            app=$(basename "$(dirname "$toml")")
+            repo=$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['upstream']['repo'])" "$toml")
+            current=$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['upstream']['tag'])" "$toml")
+            latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null || true)
+            [ -n "$latest" ] && [ "$latest" != "$current" ] || { echo "$app: $current is current"; continue; }
+            branch="sync/$app-$latest"
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then echo "$app: $branch already open"; continue; fi
+            git switch -q -c "$branch" origin/main
+            sed -i -E "s/^tag = \"$current\"/tag = \"$latest\"/; s/^build = [0-9]+/build = 1/" "$toml"
+            git commit -qam "$app: update upstream to $latest"
+            git push -q origin "$branch"
+            gh pr create --head "$branch" --base main --title "$app: update upstream to $latest" \
+              --body "Upstream released [$latest](https://github.com/$repo/releases/tag/$latest) (we're on $current). CI shows whether our patches apply, the tests pass and the brand gate is clean; see README.md, \"Update from upstream\"."
+            # PRs opened with GITHUB_TOKEN don't trigger workflows; start the build directly.
+            gh workflow run build.yml --ref "$branch" -f app="$app"
+            git switch -q --detach origin/main
+          done

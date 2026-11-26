@@ -1,0 +1,106 @@
+diff --git a/crates/dwg/Cargo.toml b/crates/dwg/Cargo.toml
+index 23d1c82..b0a4a8a 100644
+--- a/crates/dwg/Cargo.toml
++++ b/crates/dwg/Cargo.toml
+@@ -17,3 +17,8 @@ log = { workspace = true }
+ [target.'cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))'.dependencies]
+ # MPL-2.0: used as an unmodified dependency only (see plan/adr/0001 and NOTICE).
+ acadrust = "0.6.6"
++
++# EASI CAD: the web build reads and writes DWG in-process. acadrust's default `parallel`
++# feature (rayon) would spawn threads, which wasm32-unknown-unknown can't.
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++acadrust = { version = "0.6.6", default-features = false }
+diff --git a/crates/dwg/build.rs b/crates/dwg/build.rs
+index e97782a..5929e6f 100644
+--- a/crates/dwg/build.rs
++++ b/crates/dwg/build.rs
+@@ -1,12 +1,20 @@
+ //! Sets `no_dwg_bridge` on the targets built without acadrust (see Cargo.toml): the DWG functions
+ //! there return an error that says to use DXF.
+ 
++//!
++//! EASI CAD: wasm32 keeps the bridge and sets `no_dwg_worker` instead. A browser has no child
++//! processes, so the reader and writer run in-process there, under tighter size limits.
++
+ fn main() {
+     println!("cargo:rerun-if-changed=build.rs");
+     println!("cargo::rustc-check-cfg=cfg(no_dwg_bridge)");
++    println!("cargo::rustc-check-cfg=cfg(no_dwg_worker)");
+     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+-    if arch == "wasm32" || (os == "freebsd" && arch == "aarch64") {
++    if os == "freebsd" && arch == "aarch64" {
+         println!("cargo::rustc-cfg=no_dwg_bridge");
+     }
++    if arch == "wasm32" {
++        println!("cargo::rustc-cfg=no_dwg_worker");
++    }
+ }
+diff --git a/crates/dwg/src/lib.rs b/crates/dwg/src/lib.rs
+index 4d1eee2..49ac47f 100644
+--- a/crates/dwg/src/lib.rs
++++ b/crates/dwg/src/lib.rs
+@@ -62,9 +62,9 @@ fn mb(n: u64) -> String {
+     if m >= 100.0 { format!("{m:.0} MB") } else { format!("{m:.1} MB") }
+ }
+ 
+-#[cfg(not(no_dwg_bridge))]
++#[cfg(not(any(no_dwg_bridge, no_dwg_worker)))]
+ pub mod worker;
+-#[cfg(not(no_dwg_bridge))]
++#[cfg(not(any(no_dwg_bridge, no_dwg_worker)))]
+ pub use worker::{WORKER_ARG, crash_worker_for_test, decode, encode_as, encode_kept_noted, encode_noted, serve_if_asked, use_own_worker, use_worker};
+ #[cfg(not(no_dwg_bridge))]
+ mod proxy_transport;
+@@ -1556,27 +1556,42 @@ fn unsupported(version: &str) -> String {
+ const NO_BRIDGE_BUILD: &str = if cfg!(target_arch = "wasm32") { "web" } else { "FreeBSD aarch64" };
+ 
+ /// There's no worker without a bridge.
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub const WORKER_ARG: &str = "--dwg-worker";
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn serve_if_asked() -> Option<i32> {
+     None
+ }
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn use_own_worker() {}
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn decode(bytes: &[u8], limits: Limits) -> Result<(Vec<u8>, Vec<String>), String> {
+-    dwg_to_dxf_noted(bytes, limits)
++    dwg_to_dxf_noted(bytes, in_process(limits))
+ }
+-#[cfg(no_dwg_bridge)]
++
++/// In a browser tab the reader shares the page's memory (4 GB at most for wasm32) and a runaway
++/// read can't be killed apart from it, so a DWG read in-process gets tighter limits.
++#[cfg(no_dwg_worker)]
++const WEB_LIMITS: Limits = Limits { max_dwg_bytes: 64 << 20, max_dxf_bytes: 512 << 20 };
++
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
++fn in_process(limits: Limits) -> Limits {
++    #[cfg(no_dwg_worker)]
++    let limits = Limits {
++        max_dwg_bytes: limits.max_dwg_bytes.min(WEB_LIMITS.max_dwg_bytes),
++        max_dxf_bytes: limits.max_dxf_bytes.min(WEB_LIMITS.max_dxf_bytes),
++    };
++    limits
++}
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn encode_as(dxf: &[u8], version: &str) -> Result<Vec<u8>, String> {
+     dxf_to_dwg_as(dxf, version)
+ }
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn encode_noted(dxf: &[u8], version: &str) -> Result<(Vec<u8>, Unwritten), String> {
+     dxf_to_dwg_noted(dxf, version)
+ }
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn encode_kept_noted(dxf: &[u8], version: &str, kept: Option<&str>) -> Result<(Vec<u8>, Unwritten), String> {
+     match kept {
+         Some(kept) => dxf_to_dwg_kept_noted(dxf, version, kept),

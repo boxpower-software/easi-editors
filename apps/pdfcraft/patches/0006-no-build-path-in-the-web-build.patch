@@ -1,0 +1,14 @@
+diff --git a/crates/ocr/src/ocrs.rs b/crates/ocr/src/ocrs.rs
+index 53070d9..8fdc793 100644
+--- a/crates/ocr/src/ocrs.rs
++++ b/crates/ocr/src/ocrs.rs
+@@ -82,6 +82,9 @@ impl Models {
+         if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+             dirs.extend(Self::dirs_beside_exe(&exe));
+         }
++        // EASI: not in the browser build, which has no files to look in and must not carry the
++        // build machine's path.
++        #[cfg(not(target_arch = "wasm32"))]
+         dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models"));
+         dirs
+     }

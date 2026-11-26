@@ -1,0 +1,84 @@
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 8f20dc4..19f3268 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -315,7 +315,7 @@ pub enum Dialog {
+         #[serde(skip)]
+         note: String,
+     },
+-    /// Tabs: 0 About, 1 Contributors, 2 Models.
++    /// Tabs: 0 About, 1 Contributors, 2 Models, 3 Language data (EASI: 1 and 2 show About).
+     About {
+         tab: u8,
+     },
+diff --git a/crates/ui-egui/src/dialogs/dispatch.rs b/crates/ui-egui/src/dialogs/dispatch.rs
+index ae4fca4..36c32b2 100644
+--- a/crates/ui-egui/src/dialogs/dispatch.rs
++++ b/crates/ui-egui/src/dialogs/dispatch.rs
+@@ -1161,24 +1161,35 @@ fn about_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
+         return false;
+     };
+     ui.set_width(820.0);
+-    let names = [tl!("About").to_string(), tl!("Contributors").to_string(), tl!("Models").to_string(), tl!("Language data").to_string()];
+-    if let Some(i) = crate::widgets::dialog_tabs(ui, &names, *tab as usize) {
+-        *tab = i as u8;
++    // EASI: no Contributors or Models tabs (EASI's licences page and the shipped NOTICE carry the
++    // credits); `contributors` and `models` open About. In the browser no Language data tab
++    // either: its notices (craft-proof's) name the upstream apps, and the licences page has them.
++    if cfg!(target_arch = "wasm32") {
++        *tab = 0;
++    } else {
++        let names = [tl!("About").to_string(), tl!("Language data").to_string()];
++        if let Some(i) = crate::widgets::dialog_tabs(ui, &names, usize::from(*tab == 3)) {
++            *tab = if i == 1 { 3 } else { 0 };
++        }
++        ui.add_space(6.0);
+     }
+-    ui.add_space(6.0);
++    // EASI: links open a new tab; `hyperlink_to` navigates the editor's own frame on a plain click.
++    // The rebrand turns the labels and URLs below into the EASI manual and licences pages.
++    let link = |ui: &mut Ui, text: &str, url: &str| {
++        if ui.link(text).clicked() {
++            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
++        }
++    };
+     match *tab {
+-        1 => crate::credits::contributors_ui(ui),
+-        2 => crate::credits::models_ui(ui),
+-        3 => crate::language_packs::about_tab(ui),
++        3 if !cfg!(target_arch = "wasm32") => crate::language_packs::about_tab(ui),
+         _ => {
+             ui.label(egui::RichText::new(tl!("WordCraft")).font(semibold(22.0)));
+             let build = option_env!("WORDCRAFT_BUILD_SHA").map(|s| s.get(..8).unwrap_or(s)).unwrap_or(tl!("development build"));
+             ui.label(crate::i18n::fmt(tl!("Version {version} ({build})"), &[("version", env!("CARGO_PKG_VERSION")), ("build", build)]));
+             ui.label(tl!("A free, open-source word processor written from scratch in Rust.\nPart of the Crafting Apps from the ArtCraft team."));
+             ui.add_space(6.0);
+-            ui.hyperlink_to(tl!("getartcraft.com/apps/wordcraft"), "https://getartcraft.com/apps/wordcraft");
+-            ui.hyperlink_to(tl!("Join us on Discord: discord.gg/artcraft"), "https://discord.gg/artcraft");
+-            ui.hyperlink_to(tl!("Source code: github.com/storytold/wordcraft"), "https://github.com/storytold/wordcraft");
++            link(ui, tl!("getartcraft.com/apps/wordcraft"), "https://getartcraft.com/apps/wordcraft");
++            link(ui, tl!("Source code: github.com/storytold/wordcraft"), "https://github.com/storytold/wordcraft");
+             ui.add_space(6.0);
+             ui.label(egui::RichText::new(tl!("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.")).small().weak());
+         }
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index 0e7099a..ae7de03 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -8154,3 +8154,16 @@ fn recent_list_edits_work_without_a_document() {
+     assert_eq!(a.run("ui.recentRemove", json!({"path": "/tmp/alpha.docx"})).unwrap()["removed"], 1);
+     assert_eq!(a.run("ui.recentClear", json!({})).unwrap()["removed"], 0);
+ }
++
++/// EASI: About has no Contributors or Models tabs; their dialog names open About itself.
++#[test]
++fn about_has_no_contributors_or_models_tabs() {
++    use egui_kittest::kittest::Queryable;
++    let mut a = app();
++    a.run("ui.dialog", json!({"name": "contributors"})).unwrap();
++    let mut h = harness(a);
++    h.run_steps(2);
++    assert!(h.query_by_label("Contributors").is_none());
++    assert!(h.query_by_label("Models").is_none());
++    assert!(h.query_by_label("Language data").is_some(), "the desktop keeps Language data");
++}

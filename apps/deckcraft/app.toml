@@ -1,0 +1,18 @@
+# EASI Slides, from ArtCraft's DeckCraft.
+[upstream]
+repo = "storytold/deckcraft"
+tag = "v0.18.1"
+
+[easi]
+name = "EASI Slides"
+slug = "easi-slides"
+build = 0
+
+[brand]
+keep = []
+allow = []
+replace = []
+
+[tests]
+commands = ["cargo test --quiet -p deckcraft-ui-egui --lib"]
+skip = []

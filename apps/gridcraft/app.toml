@@ -1,0 +1,18 @@
+# EASI Sheets, from ArtCraft's GridCraft.
+[upstream]
+repo = "storytold/gridcraft"
+tag = "v0.19.1"
+
+[easi]
+name = "EASI Sheets"
+slug = "easi-sheets"
+build = 0
+
+[brand]
+keep = []
+allow = []
+replace = []
+
+[tests]
+commands = ["cargo test --quiet -p gridcraft-ui-egui --lib"]
+skip = []

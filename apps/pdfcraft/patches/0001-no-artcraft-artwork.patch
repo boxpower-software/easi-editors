@@ -1,0 +1,52 @@
+diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
+index 4a45817..cc56110 100644
+--- a/crates/ui-egui/src/widgets.rs
++++ b/crates/ui-egui/src/widgets.rs
+@@ -632,24 +632,33 @@ pub fn progress_notice(app: &PdfCraftApp, ctx: &egui::Context) -> bool {
+     cancel
+ }
+ 
+-/// The ArtCraft wordmark (Storyteller's brand, docs/brand/; not open source), sized to `height`.
++/// EASI PDF: BoxPower's favicon in place of ArtCraft's artwork (Storyteller's brand, not open
++/// source). Raw 48x48 RGBA, so it needs no image decoder in the shipped build; the build script
++/// (EASI's scripts/editors/build-easi-editor.sh) copies the file in beside this one.
++fn boxpower_favicon(ctx: &egui::Context) -> egui::TextureHandle {
++    let id = egui::Id::new("easi-boxpower-favicon");
++    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
++        return texture;
++    }
++    let pixels = egui::ColorImage::from_rgba_unmultiplied([48, 48], include_bytes!("boxpower-favicon-48.rgba"));
++    let texture = ctx.load_texture("easi-boxpower-favicon", pixels, egui::TextureOptions::LINEAR);
++    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
++    texture
++}
++
++/// EASI PDF: where ArtCraft's wordmark was, BoxPower's favicon and "EASI", sized to `height`.
+ pub fn artcraft_logo(ui: &mut egui::Ui, height: f32) -> Response {
+-    let dark = ui.visuals().dark_mode;
+-    let (uri, bytes): (&str, &'static [u8]) = if dark {
+-        ("bytes://artcraft-logo-white.svg", include_bytes!("../../../docs/brand/artcraft-logo-white.svg"))
+-    } else {
+-        ("bytes://artcraft-logo.svg", include_bytes!("../../../docs/brand/artcraft-logo.svg"))
+-    };
+-    ui.add(egui::Image::from_bytes(uri, bytes).max_height(height).alt_text("ArtCraft"))
++    ui.horizontal(|ui| {
++        artcraft_mark(ui, height);
++        ui.label(egui::RichText::new("EASI").strong().size(height));
++    })
++    .response
+ }
+ 
+-/// The ArtCraft mark (brand blue, works on light and dark), `size` points square.
++/// EASI PDF: where ArtCraft's mark was, BoxPower's favicon, `size` points square.
+ pub fn artcraft_mark(ui: &mut egui::Ui, size: f32) -> Response {
+-    ui.add(
+-        egui::Image::from_bytes("bytes://artcraft-mark.svg", include_bytes!("../../../docs/brand/artcraft-mark.svg"))
+-            .fit_to_exact_size(vec2(size, size))
+-            .alt_text("ArtCraft"),
+-    )
++    let texture = boxpower_favicon(ui.ctx());
++    ui.add(egui::Image::new(&texture).fit_to_exact_size(vec2(size, size)).alt_text("BoxPower"))
+ }
+ 
+ /// Buttons for every community link (`pdfcraft_engine::links`), Discord first and prominent.

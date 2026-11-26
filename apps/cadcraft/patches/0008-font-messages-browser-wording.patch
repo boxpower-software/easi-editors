@@ -1,0 +1,23 @@
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 2f46e26..6d307ec 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -331,6 +331,18 @@ fn run_language_command(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
+     };
+     app.ui.interface_language = preference;
+     let shown = app.language();
++    // The browser can't use installed fonts or another build: it only says which font is missing.
++    #[cfg(target_arch = "wasm32")]
++    if shown != preference.resolve(&app.system_languages) {
++        app.set_status(match preference.resolve(&app.system_languages) {
++            "ko" => "CADCraft has no Korean font in the browser yet, so the interface stays in English.",
++            "vi" => "CADCraft has no font with the Vietnamese letters in the browser yet, so the interface stays in English.",
++            "ar" => "CADCraft has no Arabic font in the browser yet, so the interface stays in English.",
++            "ka" => "CADCraft has no Georgian font in the browser yet, so the interface stays in English.",
++            _ => "CADCraft has no Chinese font in the browser yet, so the interface stays in English.",
++        });
++    }
++    #[cfg(not(target_arch = "wasm32"))]
+     if shown != preference.resolve(&app.system_languages) {
+         app.set_status(match preference.resolve(&app.system_languages) {
+             "ko" => {

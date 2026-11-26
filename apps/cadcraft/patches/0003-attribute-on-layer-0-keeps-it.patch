@@ -1,0 +1,44 @@
+diff --git a/crates/io/src/dxf_write/common.rs b/crates/io/src/dxf_write/common.rs
+index ef26326..7938136 100644
+--- a/crates/io/src/dxf_write/common.rs
++++ b/crates/io/src/dxf_write/common.rs
+@@ -139,13 +139,17 @@ pub(super) fn layer_and_props(w: &mut W, c: &Common, base: Option<&Common>) {
+ /// The properties attribute `a` of block reference `e` (of `ins`) is drawn with: its own, else its
+ /// definition's; an attribute defined on layer 0 is on the reference's layer. Also the
+ /// definition's properties.
++///
++/// EASI: only a layer 0 it takes from its definition becomes the reference's. One set on layer 0
++/// itself stays 0: the reader drops an attribute layer equal to its reference's, so writing the
++/// reference's would read back as the definition's (an SLD's dark tags turned yellow).
+ pub(super) fn attrib_common(d: &Drawing, e: &Entity, ins: &Insert, a: &Attrib) -> (Common, Common) {
+     let def = d
+         .block(&ins.block)
+         .and_then(|b| b.entities.iter().find(|be| matches!(&be.kind, EntityKind::AttDef(ad) if ad.tag.eq_ignore_ascii_case(&a.tag))));
+     let base = def.map(|de| de.common.clone()).unwrap_or_default();
+     let mut c = a.props.over(&base);
+-    if c.layer == "0" {
++    if c.layer == "0" && a.props.layer.is_none() {
+         c.layer.clone_from(&e.common.layer);
+     }
+     (c, base)
+diff --git a/crates/io/tests/it/attrib_props.rs b/crates/io/tests/it/attrib_props.rs
+index 3b750fa..605ccf5 100644
+--- a/crates/io/tests/it/attrib_props.rs
++++ b/crates/io/tests/it/attrib_props.rs
+@@ -101,6 +101,16 @@ fn attribute_properties_roundtrip() {
+     assert_eq!(a[2].props.color, Some(Color::ByLayer));
+ }
+ 
++/// EASI: an attribute set on layer 0 itself, under a definition on another layer, is drawn on its
++/// reference's layer; it still is after a save and reopen, not moved to its definition's layer.
++#[test]
++fn an_attribute_on_layer_0_keeps_it_under_a_definition_on_another_layer() {
++    let on_0 = AttribProps { layer: Some("0".into()), ..AttribProps::default() };
++    let (d, h) = drawing(vec![attrib("DEFLAYER", 0.0, on_0)]);
++    let a = reopened_attribs(&d, h);
++    assert_eq!(a[0].props.layer.as_deref(), Some("0"), "{a:?}");
++}
++
+ #[test]
+ fn attributes_without_properties_stay_without() {
+     let (d, h) = drawing(vec![attrib("OWN", 0.0, AttribProps::default()), attrib("NODEF", 10.0, AttribProps::default())]);

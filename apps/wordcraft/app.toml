@@ -1,0 +1,31 @@
+# EASI Word, from ArtCraft's WordCraft.
+[upstream]
+repo = "storytold/wordcraft"
+tag = "v0.18.1"
+
+[easi]
+name = "EASI Word"
+slug = "easi-word"
+build = 0
+
+[brand]
+keep = [
+  'WordCraft_20_',  # ODT marker style ids, matched on read
+]
+allow = [
+  'showDiscord',  # a field name in the stored preferences (wordcraft.ui); nothing reads or shows it since patch 0001
+  'https://github\.com/storytold/craft-i18n/releases/download/[^\s"]*',  # desktop language packs; the web build has none
+  # The header comment of craft-proof's embedded English word list (data/en-extra.txt): read as
+  # words-file data, never drawn. It lives in a dependency, which the rebrand doesn't reach.
+  '# Written by WordCraft contributors \(MIT OR Apache-2\.0\); see ATTRIBUTION\.md\.',
+]
+# Exact text the name rule can't reach whole, before it runs.
+replace = [
+  # LaTeX export's header comment: the rule would leave "(/docs/…)", a link only EASI resolves.
+  ["% Written by WordCraft (https://getartcraft.com/apps/wordcraft).", "% Written by EASI Word."],
+]
+
+[tests]
+commands = ["cargo test --quiet -p wordcraft-ui-egui --lib"]
+# Fail on pristine upstream on a machine without ArtCraft's optional font packs.
+skip = ["rtl_template_titles_are_right_aligned", "interface_symbols_have_glyphs"]

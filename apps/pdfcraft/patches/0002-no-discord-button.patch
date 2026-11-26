@@ -1,0 +1,143 @@
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index 4cc264e..f3b5f49 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -72,9 +72,9 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+                     app.active = None;
+                     app.combine_tab.focused = false;
+                 }
+-                // Reserve the three icon buttons, Discord and their gaps outside the scrolling tabs.
+-                let controls_width = ui.fonts_mut(|f| f.layout_no_wrap("Discord".into(), theme::medium(13.0), t.text).size().x)
+-                    + 3.0 * button
++                // Reserve the three icon buttons and their gaps outside the scrolling tabs (EASI:
++                // no Discord button).
++                let controls_width = 3.0 * button
+                     + 54.0
+                     + window_controls::width(&controls.right);
+                 // Open stays in sight after the tabs: its icon, text and padding, and the gaps around it.
+@@ -275,10 +275,6 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+                     if icons::button(ui, "circle-help", button, false, tl!("Keyboard shortcuts")).clicked() {
+                         app.dialog = Some(Dialog::Shortcuts);
+                     }
+-                    // One click to the community, from anywhere in the app.
+-                    if widgets::ghost_button_sized(ui, "messages-square", "Discord", tab_h).on_hover_text(pdfcraft_engine::links::DISCORD).clicked() {
+-                        app.execute("help.discord");
+-                    }
+                 });
+             });
+         });
+diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
+index cc56110..cfa3c98 100644
+--- a/crates/ui-egui/src/widgets.rs
++++ b/crates/ui-egui/src/widgets.rs
+@@ -668,7 +668,11 @@ pub fn community_links(ui: &mut egui::Ui) -> Option<&'static str> {
+     ui.horizontal_wrapped(|ui| {
+         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+         for (i, l) in pdfcraft_engine::links::LINKS.iter().enumerate() {
+-            let resp = if i == 0 { icon_pill(ui, l.icon, tl!("Join our Discord"), true) } else { icon_pill(ui, l.icon, tl!(l.label), false) };
++            // EASI: every link leads to the EASI manual, so only the first is shown.
++            if i > 0 {
++                break;
++            }
++            let resp = icon_pill(ui, l.icon, tl!(l.label), true);
+             if resp.on_hover_text(l.url).clicked() {
+                 clicked = Some(l.command);
+             }
+diff --git a/crates/ui-egui/tests/it/links.rs b/crates/ui-egui/tests/it/links.rs
+index f08e9d4..340962a 100644
+--- a/crates/ui-egui/tests/it/links.rs
++++ b/crates/ui-egui/tests/it/links.rs
+@@ -1,5 +1,5 @@
+-//! Community links: the Discord button is one click away everywhere; Help menu, About dialog and
+-//! home screen open the ArtCraft and PdfCraft pages.
++//! Community links: Help menu, About dialog and home screen open them (EASI: one link, no Discord
++//! button in the title bar).
+ 
+ use egui_kittest::Harness;
+ use egui_kittest::kittest::Queryable;
+@@ -17,23 +17,10 @@ fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, P
+     h
+ }
+ 
+-#[test]
+-fn discord_button_in_the_top_bar_opens_discord() {
+-    let mut h = harness(|_| {});
+-    h.get_by_label("Discord").click();
+-    h.run_steps(2);
+-    assert_eq!(h.state().last_opened_url.as_deref(), Some(links::DISCORD));
+-    assert_eq!(links::DISCORD, "https://discord.gg/artcraft");
+-}
+-
+ #[test]
+ fn home_screen_links() {
+-    for (label, url) in [
+-        ("Join our Discord", links::DISCORD),
+-        ("PdfCraft web page", "https://getartcraft.com/apps/pdfcraft"),
+-        ("PdfCraft on GitHub", "https://github.com/storytold/pdfcraft"),
+-        ("ArtCraft website", "https://getartcraft.com"),
+-    ] {
++    // EASI: one link on the home screen; the others lead to the same manual.
++    for (label, url) in [("Join the ArtCraft Discord", links::DISCORD)] {
+         let mut h = harness(|_| {});
+         h.get_by_label("Join the ArtCraft community");
+         h.get_by_label(label).click();
+@@ -50,7 +37,7 @@ fn home_community_card_closes_for_this_run() {
+     h.run_steps(2);
+     assert!(h.state().community_card_closed);
+     assert!(h.query_by_label("Join the ArtCraft community").is_none());
+-    assert!(h.query_by_label("Join our Discord").is_none());
++    assert!(h.query_by_label("Join the ArtCraft Discord").is_none());
+     // Not remembered: a fresh app shows the card again.
+     assert!(!PdfCraftApp::new().community_card_closed);
+ }
+@@ -63,8 +50,9 @@ fn about_dialog_shows_the_brand_and_links() {
+         app.open_bytes("one.pdf", None, pdf.to_vec()).unwrap();
+         app.dialog = Some(Dialog::About);
+     });
+-    assert!(h.query_all_by_label("ArtCraft").count() >= 2, "the mark and the wordmark (alt text)");
+-    h.get_by_label("Join our Discord").click();
++    // EASI: the BoxPower mark in place of ArtCraft's (patch 0001).
++    assert!(h.query_all_by_label("BoxPower").count() >= 1, "the mark (alt text)");
++    h.get_by_label("Join the ArtCraft Discord").click();
+     h.run_steps(2);
+     assert_eq!(h.state().last_opened_url.as_deref(), Some(links::DISCORD));
+ }
+diff --git a/crates/ui-egui/tests/it/ui.rs b/crates/ui-egui/tests/it/ui.rs
+index 3d70d66..80f1444 100644
+--- a/crates/ui-egui/tests/it/ui.rs
++++ b/crates/ui-egui/tests/it/ui.rs
+@@ -695,7 +695,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
+         }
+     });
+     let open = h.get_by_label("Open").rect();
+-    let discord = h.get_by_label("Discord").rect();
++    let discord = h.get_by_label("Keyboard shortcuts").rect();
+     assert!(open.right() <= discord.left(), "Open {open:?} must not run under Discord {discord:?}");
+     let mut previous_right = f32::MIN;
+     for i in 0..5 {
+@@ -720,14 +720,14 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
+     assert_eq!(enabled(&h, "Scroll tabs right"), Some(true), "and then there is more to the right");
+     let open = h.get_by_label("Open").rect();
+     let right = h.get_by_label("Scroll tabs right").rect();
+-    assert!(right.right() <= open.left() + 0.5 && open.right() <= h.get_by_label("Discord").rect().left());
++    assert!(right.right() <= open.left() + 0.5 && open.right() <= h.get_by_label("Keyboard shortcuts").rect().left());
+     // Twenty: Open stays in sight left of Discord.
+     for i in 0..13 {
+         h.state_mut().open_bytes(&format!("more-{i:02}.pdf"), None, FIXTURE.to_vec()).unwrap();
+     }
+     h.run_steps(4);
+     let open = h.get_by_label("Open").rect();
+-    let discord = h.get_by_label("Discord").rect();
++    let discord = h.get_by_label("Keyboard shortcuts").rect();
+     assert!(open.left() > 0.0 && open.right() <= discord.left(), "Open {open:?} stays in sight left of Discord {discord:?}");
+ }
+ 
+@@ -741,7 +741,7 @@ fn the_integrated_title_bar_is_the_traffic_light_band() {
+         app.open_bytes("band.pdf", None, FIXTURE.to_vec()).unwrap();
+     });
+     let band = 28.0;
+-    for label in ["Home", "band.pdf", "Open", "Discord", "Keyboard shortcuts"] {
++    for label in ["Home", "band.pdf", "Open", "Keyboard shortcuts"] {
+         let r = h.get_by_label(label).rect();
+         assert!(r.top() >= 0.0 && r.bottom() <= band, "{label}: {r:?} inside the {band} pt title bar");
+         assert!(r.height() >= 24.0, "{label}: {r:?} stays clickable");

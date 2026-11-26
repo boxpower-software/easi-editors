@@ -1,0 +1,57 @@
+diff --git a/crates/engine/src/session/interactive.rs b/crates/engine/src/session/interactive.rs
+index 273ce08..e127844 100644
+--- a/crates/engine/src/session/interactive.rs
++++ b/crates/engine/src/session/interactive.rs
+@@ -416,9 +416,20 @@ impl Session {
+     pub(super) fn after_command(&mut self, before: Option<&Arc<Drawing>>, uid: Option<u64>, ok: bool) {
+         #[cfg(test)]
+         crate::guard::tests::panic_if_armed();
++        // EASI: a drawing the command just brought up (OPEN, NEW, a switch to it) and still as
++        // it was saved: what the passes tidy in it (group members its file no longer has) is
++        // part of reading it, not a change, so it stays saved, as loading its images does
++        // (cmd/image.rs). Otherwise a DWG opened from EASI Drive asked "unsaved changes?".
++        let fresh = self.state().ok().filter(|st| Some(st.uid) != uid && Arc::ptr_eq(&st.doc, &st.saved)).map(|st| st.uid);
+         cmd::groups::after_command(self, before);
+         cmd::constraints::after_command(self, before, ok);
+         assoc::after_command(self, before, uid);
++        if let Some(opened) = fresh
++            && let Ok(st) = self.state_mut()
++            && st.uid == opened
++        {
++            st.saved = st.doc.clone();
++        }
+     }
+ 
+     fn resume_suspended(&mut self) {
+diff --git a/crates/engine/tests/opened_drawing_is_saved.rs b/crates/engine/tests/opened_drawing_is_saved.rs
+new file mode 100644
+index 0000000..b42e6ee
+--- /dev/null
++++ b/crates/engine/tests/opened_drawing_is_saved.rs
+@@ -0,0 +1,26 @@
++//! EASI: a drawing that reads with a group naming objects its file doesn't have opens as saved.
++//! The group is tidied on open, which is part of reading the file, not a change to it.
++
++use cadcraft_engine::Session;
++use cadcraft_engine::cmd::file::{IoHooks, base64_encode, set_io};
++use cadcraft_engine::doc::{Drawing, Group, Handle};
++use serde_json::json;
++
++#[test]
++fn a_drawing_with_a_stale_group_opens_unchanged() {
++    set_io(IoHooks {
++        read: |_, _| {
++            let mut d = Drawing::new_metric();
++            d.groups.push(Group { name: "GONE".into(), description: String::new(), selectable: true, members: vec![Handle(0xABCDE)] });
++            Ok(d)
++        },
++        write: |_, _| Ok(Vec::new()),
++        plot: None,
++    });
++    let mut s = Session::empty();
++    s.execute("open", &json!({ "data": base64_encode(b"0\nEOF\n"), "name": "Plan.dwg" })).unwrap();
++    let st = s.state().unwrap();
++    assert!(st.doc.groups.is_empty(), "the stale group is tidied");
++    assert!(!st.is_dirty(), "and the drawing still counts as saved");
++    assert!(st.undo.is_empty(), "with no undo step");
++}

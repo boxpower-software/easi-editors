@@ -1,0 +1,28 @@
+# EASI PDF, from ArtCraft's PdfCraft.
+[upstream]
+repo = "storytold/pdfcraft"
+tag = "v0.21.1"
+
+[easi]
+name = "EASI PDF"
+slug = "easi-pdf"
+build = 0
+
+[brand]
+keep = [
+  'https://github\.com/storytold/pdfcraft#xfdf',  # XFDF namespace other files rely on
+  '%PdfCraft',                    # content-stream markers it finds again in files it saved
+  'Registry \(PdfCraft\)',        # the OCR text layer's CMap registry
+  'PdfCraft\.(?:app|portable)\b', # desktop install paths (not in the web build)
+]
+allow = []
+replace = []
+
+[tests]
+commands = ["cargo test --quiet -p pdfcraft-ui-egui --lib"]
+# Needs a local LibreOffice that can convert (desktop Office import).
+skip = ["file_open_converts_an_office_document_on_the_worker"]
+
+[models]
+# Scan & OCR fetches its models from models/ beside index.html.
+command = "cargo xtask models {site}/models && rm -f {site}/models/*.part"

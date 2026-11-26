@@ -1,0 +1,33 @@
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index 1108c4c..48a184c 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -230,8 +230,15 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+             }
+         })),
+         open_url: Some(Box::new(|url: &str| {
++            // Besides external links, a same-origin path ("/docs/…", the About dialog's links)
++            // opens in a new tab of the page that embeds the editor.
++            let url = match gridcraft_engine::links::classify(url) {
++                gridcraft_engine::links::LinkKind::External(url) => Some(url),
++                gridcraft_engine::links::LinkKind::Internal(path) if same_origin_path(&path) => Some(path),
++                _ => None,
++            };
+             if let Some(w) = web_sys::window()
+-                && let gridcraft_engine::links::LinkKind::External(url) = gridcraft_engine::links::classify(url)
++                && let Some(url) = url
+             {
+                 // With `noopener` the new browsing context can't hold a reference back to the
+                 // editor window and navigate it while the user reads the linked page. It must be a
+@@ -244,6 +251,11 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+     }
+ }
+ 
++/// A path on the embedding page's own origin. Browsers read "/\host" like "//host", another origin.
++fn same_origin_path(path: &str) -> bool {
++    path.strip_prefix('/').is_some_and(|rest| !rest.starts_with(['/', '\\']))
++}
++
+ /// Start inside the copy gesture; deferring `write` can lose browser user activation.
+ fn copy_html(html: &str, text: &str) -> Result<(), String> {
+     let js = |e: wasm_bindgen::JsValue| format!("{e:?}");

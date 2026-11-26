@@ -1,0 +1,15 @@
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index c2f23ee..7b3beb1 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -14,6 +14,10 @@ pub(crate) fn dictionary_problem(lang: &str, unreadable: &Option<(std::path::Pat
+             tl!("The spelling dictionary for {language} couldn't be read, so it isn't checked. File: {file}. Reason: {reason}"),
+             &[("language", lang), ("file", &crate::i18n::isolate_path(&file.to_string_lossy())), ("reason", reason)],
+         )),
++        // EASI: the browser has no dictionary folder or system locations to point to.
++        (None, Some(_)) if cfg!(target_arch = "wasm32") => {
++            Some(tl!("WordCraft has no spelling dictionary for this language in the browser.").to_string())
++        }
+         (None, Some(name)) => Some(crate::i18n::fmt(
+             tl!(
+                 "No spelling dictionary for {language} is installed, so it isn't checked. WordCraft looks for the Hunspell dictionary {name} in the WORDCRAFT_DICTIONARIES folder and in the usual system locations."

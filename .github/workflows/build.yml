@@ -1,0 +1,54 @@
+# Builds every app a PR touches: tests, the web build and the brand gate.
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "App to build (cadcraft, wordcraft, gridcraft, pdfcraft, deckcraft or all)"
+        default: all
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      apps: ${{ steps.pick.outputs.apps }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        env:
+          INPUT: ${{ github.event.inputs.app }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          all='["cadcraft","wordcraft","gridcraft","pdfcraft","deckcraft"]'
+          if [ -n "$INPUT" ]; then
+            [ "$INPUT" = all ] && echo "apps=$all" >> "$GITHUB_OUTPUT" || echo "apps=[\"$INPUT\"]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only "$BASE" HEAD 2>/dev/null || echo tools/)
+          # A change to the shared tool, assets or workflows rebuilds every app.
+          if echo "$files" | grep -qE '^(tools|assets|\.github)/'; then
+            echo "apps=$all" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          apps=$(echo "$files" | sed -nE 's#^apps/([a-z]+)/.*#\1#p' | sort -u | jq -R . | jq -sc .)
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changed
+    if: needs.changed.outputs.apps != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.changed.outputs.apps) }}
+    uses: ./.github/workflows/build-app.yml
+    with:
+      app: ${{ matrix.app }}

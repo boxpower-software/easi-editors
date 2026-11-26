@@ -1,0 +1,96 @@
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 194533d..238b512 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -818,7 +818,7 @@ fn account(app: &mut SheetApp, ui: &mut Ui) {
+         ui.vertical(|ui| {
+             ui.add_space(14.0);
+             ui.label(RichText::new(lang.tr("About GridCraft")).font(theme::ui_bold(13.5)).color(t.text));
+-            dim(ui, lang.tr("Version, contributors and the AI models that helped"));
++            dim(ui, lang.tr("Version and open-source licences"));
+         });
+     });
+ }
+diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
+index a95878e..563d009 100644
+--- a/crates/ui-egui/src/dialogs/about.rs
++++ b/crates/ui-egui/src/dialogs/about.rs
+@@ -1,26 +1,20 @@
+ use super::Dialog;
+ 
+-/// Help ▸ About GridCraft: the app, its contributors and the AI models that helped. The credits
+-/// are compiled in (`crate::credits`, docs/contributors.md).
+-pub(super) fn about(ui: &mut egui::Ui, d: &mut Dialog) {
+-    ui.horizontal(|ui| {
+-        for tab in ["About", "Contributors", "Models"] {
+-            if ui.selectable_label(d.tab == tab, tab).clicked() {
+-                d.tab = tab.to_string();
+-            }
+-        }
+-    });
+-    ui.separator();
+-    match d.tab.as_str() {
+-        "Contributors" => crate::credits::contributors_ui(ui),
+-        "Models" => crate::credits::models_ui(ui),
+-        _ => {
+-            ui.heading("GridCraft");
+-            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+-            ui.add_space(4.0);
+-            ui.label("A clean-room, open-source, Rust-native spreadsheet. Part of ArtCraft.");
+-            ui.hyperlink_to("getartcraft.com/apps/gridcraft", "https://getartcraft.com/apps/gridcraft");
+-            ui.hyperlink_to("Join the ArtCraft Discord", "https://discord.gg/artcraft");
+-        }
++/// Help ▸ About GridCraft: the app, its version and where to read more. Credits live in the
++/// open-source licences page and the LICENSE/NOTICE files shipped with the build.
++pub(super) fn about(ui: &mut egui::Ui, _d: &mut Dialog) {
++    ui.heading("GridCraft");
++    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
++    ui.add_space(4.0);
++    ui.label("A clean-room, open-source, Rust-native spreadsheet. Part of ArtCraft.");
++    new_tab_link(ui, "getartcraft.com/apps/gridcraft", "https://getartcraft.com/apps/gridcraft");
++    new_tab_link(ui, "Open-source licences", "/docs/user-manual/apps-editors-licences");
++}
++
++/// A plain click on `hyperlink_to` opens in the same tab, which would navigate an embedded
++/// editor away from unsaved work; these always open a new tab.
++fn new_tab_link(ui: &mut egui::Ui, label: &str, url: &str) {
++    if ui.link(label).on_hover_text(url).clicked() {
++        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+     }
+ }
+diff --git a/crates/ui-egui/src/ribbon/automate.rs b/crates/ui-egui/src/ribbon/automate.rs
+index f254665..e17fde3 100644
+--- a/crates/ui-egui/src/ribbon/automate.rs
++++ b/crates/ui-egui/src/ribbon/automate.rs
+@@ -90,7 +90,7 @@ pub(super) fn automate(app: &mut SheetApp, ui: &mut Ui) {
+     if __k.clicked() {
+         app.run_or_alert("app.checkForUpdates", json!({}));
+     }
+-    let __k = big_button(ui, Icon::Script, "About\nGridCraft", "Version, contributors and the AI models that helped", false);
++    let __k = big_button(ui, Icon::Script, "About\nGridCraft", "Version and open-source licences", false);
+     control_keytip(app, ui, &__k, "about");
+     if __k.clicked() {
+         app.open_dialog("about", json!({}));
+diff --git a/crates/ui-egui/tests/it/interaction.rs b/crates/ui-egui/tests/it/interaction.rs
+index 783c5e3..80ed1b7 100644
+--- a/crates/ui-egui/tests/it/interaction.rs
++++ b/crates/ui-egui/tests/it/interaction.rs
+@@ -1273,14 +1273,11 @@ fn solver_results_write_the_chosen_reports() {
+ }
+ 
+ #[test]
+-fn about_renders_every_tab() {
++fn about_renders() {
+     let mut h = harness(blank());
+-    for tab in ["About", "Contributors", "Models"] {
+-        h.state_mut().open_dialog("about", json!({"tab": tab}));
+-        h.run_steps(2);
+-        assert_eq!(h.state().dialog.as_ref().map(|d| d.tab.clone()).as_deref(), Some(tab));
+-        h.state_mut().dialog = None;
+-    }
++    h.state_mut().open_dialog("about", json!({}));
++    h.run_steps(2);
++    assert_eq!(h.state().dialog.as_ref().map(|d| d.name.clone()).as_deref(), Some("about"));
+ }
+ 
+ #[test]

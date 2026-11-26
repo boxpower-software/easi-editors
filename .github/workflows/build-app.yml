@@ -1,0 +1,37 @@
+# One app's build, shared by build.yml and release.yml.
+name: build-app
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      # A full app build (tests + release wasm) needs more disk than the runner leaves free.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ inputs.app }}
+          workspaces: "work/${{ inputs.app }}/src -> ../target"
+          cache-on-failure: true
+      - name: Build, test and check the brand
+        run: python3 tools/editors.py build ${{ inputs.app }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.app }}
+          path: out/
+          retention-days: 14

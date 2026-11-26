@@ -1,0 +1,84 @@
+diff --git a/crates/ui-egui/src/data_names.rs b/crates/ui-egui/src/data_names.rs
+new file mode 100644
+index 0000000..774f564
+--- /dev/null
++++ b/crates/ui-egui/src/data_names.rs
+@@ -0,0 +1,27 @@
++//! Built-in names stored in drawings (the plot devices and the Standard text style's font) keep
++//! the product name other programs read back; on screen they carry this app's name.
++
++/// `stored` as shown: a built-in device or font name with this app's name, anything else as is.
++pub fn shown(stored: &str) -> String {
++    // The stored product name, taken from a stored name rather than written out here.
++    let product = cadcraft_fonts::BUILTIN_FONT.strip_suffix(" Stroke").unwrap_or(cadcraft_fonts::BUILTIN_FONT);
++    match stored.strip_prefix(product).and_then(|rest| rest.strip_prefix(' ')) {
++        Some(kind @ ("PDF" | "PNG" | "SVG" | "Stroke")) => format!("{} {kind}", "CADCraft"),
++        _ => stored.to_string(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::shown;
++
++    #[test]
++    fn built_in_names_show_the_app_name_and_others_stay() {
++        assert_eq!(shown(cadcraft_fonts::BUILTIN_FONT), format!("{} Stroke", "CADCraft"));
++        for device in cadcraft_engine::cmd::plotters::devices().iter().take(3) {
++            assert!(shown(&device.name).starts_with(&format!("{} ", "CADCraft")), "{}", device.name);
++        }
++        assert_eq!(shown("Arial"), "Arial");
++        assert_eq!(shown("None"), "None");
++    }
++}
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 41787b0..ba3840a 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod fault;
+ // The Find and Replace window behind the FIND command.
+ pub mod finddlg;
+ pub mod hatchdlg;
++mod data_names;
+ mod mtext_editor;
+ mod panel_state;
+ pub mod spacemouse;
+diff --git a/crates/ui-egui/src/managers.rs b/crates/ui-egui/src/managers.rs
+index e1bafb0..d72d2e3 100644
+--- a/crates/ui-egui/src/managers.rs
++++ b/crates/ui-egui/src/managers.rs
+@@ -608,7 +608,7 @@ fn page_rows(
+ ) -> Option<(&'static str, Value)> {
+     let mut change = None;
+     ui.label("Printer/plotter");
+-    craft_ui::ComboBox::from_id_salt(salt.with("device")).selected_text(device_label(page)).width(190.0).show_ui(ui, |ui| {
++    craft_ui::ComboBox::from_id_salt(salt.with("device")).selected_text(crate::data_names::shown(device_label(page))).width(190.0).show_ui(ui, |ui| {
+         if ui.selectable_label(device_label(page) == "None", "None").on_hover_text("PDF on the paper chosen below").clicked()
+             && device_label(page) != "None"
+         {
+@@ -616,7 +616,7 @@ fn page_rows(
+         }
+         for dev in choices.devices.iter() {
+             let on = dev.name.eq_ignore_ascii_case(&page.device);
+-            if ui.selectable_label(on, &dev.name).on_hover_text(format!("{} ({})", dev.description, dev.output.as_str().to_uppercase())).clicked()
++            if ui.selectable_label(on, crate::data_names::shown(&dev.name)).on_hover_text(format!("{} ({})", dev.description, dev.output.as_str().to_uppercase())).clicked()
+                 && !on
+             {
+                 change = Some(("device", json!(dev.name)));
+diff --git a/crates/ui-egui/src/mtext_editor.rs b/crates/ui-egui/src/mtext_editor.rs
+index 941940e..8eb8163 100644
+--- a/crates/ui-egui/src/mtext_editor.rs
++++ b/crates/ui-egui/src/mtext_editor.rs
+@@ -253,10 +253,10 @@ fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
+         let shown = cur.font.clone().unwrap_or_else(|| st.fmt.base_font.clone());
+         craft_ui::ComboBox::from_id_salt("mtext_font")
+             .width(120.0)
+-            .selected_text(shown.clone())
++            .selected_text(crate::data_names::shown(&shown))
+             .show_ui(ui, |ui| {
+                 for fam in FAMILIES.iter().map(ToString::to_string).chain(cur.font.clone().filter(|f| !FAMILIES.contains(&f.as_str()))) {
+-                    if ui.selectable_label(shown == fam, &fam).clicked() {
++                    if ui.selectable_label(shown == fam, crate::data_names::shown(&fam)).clicked() {
+                         change(st, |c| c.font = Some(fam.clone()));
+                         refocus = true;
+                     }

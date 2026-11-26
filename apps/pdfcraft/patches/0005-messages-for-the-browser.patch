@@ -1,0 +1,268 @@
+diff --git a/crates/annot/src/tests.rs b/crates/annot/src/tests.rs
+index 980959d..7ab773b 100644
+--- a/crates/annot/src/tests.rs
++++ b/crates/annot/src/tests.rs
+@@ -5476,7 +5476,7 @@ fn thai_in_fill_sign_text_and_text_boxes_is_drawn_from_the_thai_face() {
+     if pdfcraft_fonts::document_thai_font().is_none() {
+         for shape in shapes {
+             let err = add_annotation(&mut doc, &item(shape), &meta("t")).unwrap_err();
+-            assert!(matches!(&err, AnnotError::Undrawable(m) if m.contains("Thai") && m.contains("CRAFT_FONTS_DIR")), "{err:?}");
++            assert!(matches!(&err, AnnotError::Undrawable(m) if m.contains("Thai") && m.contains("font")), "{err:?}");
+         }
+         assert_eq!(list(&doc, 0).len(), 1, "nothing was added");
+         let t = add_annotation(&mut doc, &new(0, Shape::TextBox { rect: [100.0, 600.0, 300.0, 650.0], font_size: 12.0 }), &meta("b")).unwrap();
+diff --git a/crates/automation/tests/it/automation.rs b/crates/automation/tests/it/automation.rs
+index db13984..9a4648d 100644
+--- a/crates/automation/tests/it/automation.rs
++++ b/crates/automation/tests/it/automation.rs
+@@ -11588,7 +11588,7 @@ fn thai_in_fill_sign_text_comments_fields_and_page_marks_is_drawn_and_found() {
+     if pdfcraft_fonts::document_thai_font().is_none() {
+         for (tool, args) in calls {
+             let err = a.call(tool, &args).unwrap_err().to_string();
+-            assert!(err.contains("Thai") && err.contains("CRAFT_FONTS_DIR"), "{tool}: {err}");
++            assert!(err.contains("Thai") && err.contains("font"), "{tool}: {err}");
+         }
+         assert_eq!(ok(&mut a, "comment_list", json!({"doc": doc}))["comments"].as_array().map(Vec::len), Some(0));
+         return;
+diff --git a/crates/edit/src/added/layout.rs b/crates/edit/src/added/layout.rs
+index a6a5522..54fc243 100644
+--- a/crates/edit/src/added/layout.rs
++++ b/crates/edit/src/added/layout.rs
+@@ -320,9 +320,7 @@ pub(crate) fn shaped_width(t: &AddedText, s: &str, rtl: bool) -> f64 {
+ 
+ pub(super) fn arabic_error(e: GlyphError, text: &str) -> EditError {
+     EditError::Invalid(match e {
+-        GlyphError::NoFont => "Arabic text needs PdfCraft's Arabic font, which this build doesn't include \
+-                               (to build it in, set CRAFT_FONTS_DIR to a craft-fonts checkout that has an Arab face)"
+-            .into(),
++        GlyphError::NoFont => "Arabic text can't be added here: no Arabic font is available".into(),
+         GlyphError::Missing => format!("the Arabic font can't show \"{text}\""),
+         GlyphError::TooComplex => format!("the Arabic font's glyphs for \"{text}\" are too complex"),
+     })
+@@ -330,9 +328,7 @@ pub(super) fn arabic_error(e: GlyphError, text: &str) -> EditError {
+ 
+ pub(super) fn hebrew_error(e: GlyphError, text: &str) -> EditError {
+     EditError::Invalid(match e {
+-        GlyphError::NoFont => "Hebrew text needs PdfCraft's Hebrew font, which this build doesn't include \
+-                               (to build it in, set CRAFT_FONTS_DIR to a craft-fonts checkout that has a Hebr face)"
+-            .into(),
++        GlyphError::NoFont => "Hebrew text can't be added here: no Hebrew font is available".into(),
+         GlyphError::Missing => format!("the Hebrew font can't show \"{text}\""),
+         GlyphError::TooComplex => format!("the Hebrew font's glyphs for \"{text}\" are too complex"),
+     })
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index b956cb7..f2095b5 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -1561,7 +1561,7 @@ fn added_arabic_text_is_shaped_in_display_order_and_stays_searchable() {
+     if pdfcraft_fonts::document_arabic_font().is_none() {
+         eprintln!("skipping the Arabic drawing checks: built without a craft-fonts Arab face (set CRAFT_FONTS_DIR)");
+         let err = add_content(&mut doc, 0, &Content::Text(text)).unwrap_err();
+-        assert!(matches!(&err, EditError::Invalid(m) if m.contains("CRAFT_FONTS_DIR")), "{err:?}");
++        assert!(matches!(&err, EditError::Invalid(m) if m.contains("font")), "{err:?}");
+         assert!(!doc.is_modified(), "nothing is written when the font is missing");
+         return;
+     }
+@@ -2559,7 +2559,7 @@ fn japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts()
+     if without_craft_fonts("japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts") {
+         // Without craft-fonts the long text gets the clear error, not the old limit message.
+         let err = text::replace_line(&mut doc, 0, 0, &replacement).unwrap_err().to_string();
+-        assert!(err.contains("CRAFT_FONTS_DIR"), "{err}");
++        assert!(err.contains("font"), "{err}");
+         return;
+     }
+     text::replace_line(&mut doc, 0, 0, &replacement).unwrap();
+@@ -2695,7 +2695,7 @@ fn styled_fallback_budget_is_enforced_before_objects_are_written() {
+     assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), original, "refusal must add no objects");
+     assert_eq!(write_incremental(&snapshot, &SaveOptions::default()).unwrap(), original);
+     if without_craft_fonts("styled_fallback_budget_is_enforced_before_objects_are_written") {
+-        assert!(err.contains("CRAFT_FONTS_DIR"), "{err}");
++        assert!(err.contains("font"), "{err}");
+         return;
+     }
+     assert!(err.contains("more than 64 fallback glyphs"), "{err}");
+@@ -3009,7 +3009,7 @@ fn japanese_edit_without_craft_fonts_is_a_clear_error() {
+     }
+     for result in [line.map(|_| ()), block.map(|_| ())] {
+         let Err(EditError::Invalid(msg)) = result else { panic!("expected a clear error, got {result:?}") };
+-        assert!(msg.contains("Japanese fallback font") && msg.contains("CRAFT_FONTS_DIR"), "{msg}");
++        assert!(msg.contains("Japanese font") && msg.contains("font"), "{msg}");
+     }
+     assert_eq!(page_content_bytes(&doc, 0), before);
+     let latin = text::replace_line(&mut doc, 0, 0, "Hello").unwrap();
+@@ -6756,7 +6756,7 @@ fn hebrew_letters_the_page_font_lacks_use_the_hebrew_face() {
+     let line = text::replace_line(&mut doc, 0, 0, typed);
+     if pdfcraft_fonts::document_hebrew_font(false).is_none() {
+         let Err(EditError::Invalid(msg)) = line else { panic!("expected a clear error, got {line:?}") };
+-        assert!(msg.contains("Hebrew fallback font") && msg.contains("CRAFT_FONTS_DIR"), "{msg}");
++        assert!(msg.contains("Hebrew font") && msg.contains("font"), "{msg}");
+         assert_eq!(page_content_bytes(&doc, 0), before);
+         eprintln!("built without a craft-fonts Hebrew face: the Type 3 path is checked with CRAFT_FONTS_DIR");
+         return;
+@@ -6831,7 +6831,7 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
+     if pdfcraft_fonts::document_thai_font().is_none() {
+         let mut doc = fixture();
+         for err in [add_header_footer(&mut doc, &[0], &footer, false, &cx()).unwrap_err(), add_watermark(&mut doc, &[0], &wm, false).unwrap_err()] {
+-            assert!(matches!(&err, EditError::Invalid(m) if m.contains("Thai") && m.contains("CRAFT_FONTS_DIR")), "{err:?}");
++            assert!(matches!(&err, EditError::Invalid(m) if m.contains("Thai") && m.contains("font")), "{err:?}");
+         }
+         assert!(!doc.is_modified(), "nothing is written when the font is missing");
+         assert_eq!((footer.first_undrawable(), wm.first_undrawable()), (Some('ห'), Some('ล')));
+@@ -6918,7 +6918,7 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
+     } else {
+         // #403's own refusal says what's missing; the Add-text editor still keeps the draft.
+         let err = add_content(&mut doc, 0, &Content::Text(arabic("مرحبا Hello"))).unwrap_err().to_string();
+-        assert!(err.contains("CRAFT_FONTS_DIR"), "{err}");
++        assert!(err.contains("font"), "{err}");
+         assert_eq!(first_undrawable(&arabic("مرحبا Hello")), Some('م'));
+         // An existing item may still take Arabic (#403 keeps it movable), but nothing else that
+         // the standard font would write as `?`.
+@@ -7405,7 +7405,7 @@ fn added_thai_text_wraps_clusters_and_survives_reopen() {
+         assert_eq!(first_undrawable(&t), Some('ส'));
+         let before = list_added(&doc);
+         let err = add_content(&mut doc, 0, &Content::Text(t)).unwrap_err().to_string();
+-        assert!(err.contains("Thai") && err.contains("CRAFT_FONTS_DIR"), "{err}");
++        assert!(err.contains("Thai") && err.contains("font"), "{err}");
+         assert_eq!(list_added(&doc), before);
+         return;
+     }
+diff --git a/crates/edit/src/text/fallback.rs b/crates/edit/src/text/fallback.rs
+index d186548..3d6aa20 100644
+--- a/crates/edit/src/text/fallback.rs
++++ b/crates/edit/src/text/fallback.rs
+@@ -302,12 +302,7 @@ pub(crate) fn no_fallback_font(text: &str) -> EditError {
+         return no_japanese_font();
+     }
+     let Some(ch) = text.chars().find(|c| !c.is_whitespace() && !is_win_ansi_char(*c)) else { return no_japanese_font() };
+-    EditError::Invalid(format!(
+-        "the paragraph's font has no glyph for {ch} (U+{:04X}) and this build has no fallback font for it; \
+-         choose a font that has it (Load font… or Installed fonts…), or use an official release, which includes \
+-         PdfCraft's fallback fonts (to build them in, set CRAFT_FONTS_DIR to a craft-fonts checkout)",
+-        u32::from(ch)
+-    ))
++    EditError::Invalid(format!("this text needs a font with {ch} (U+{:04X}): choose one with Load font… or Installed fonts…", u32::from(ch)))
+ }
+ 
+ /// The character the craft-fonts Japanese faces are for: kana, CJK ideographs and their compatibility
+@@ -324,9 +319,7 @@ pub(crate) fn no_glyph_for(face: &CraftFont, ch: char) -> EditError {
+         return no_japanese_font();
+     }
+     EditError::Invalid(format!(
+-        "the {} fallback font has no glyph for {ch} (U+{:04X}), and no fallback face covers the text; \
+-         choose a font that has it (Load font… or Installed fonts…), or use an official release, which includes \
+-         PdfCraft's fallback fonts (to build them in, set CRAFT_FONTS_DIR to a craft-fonts checkout)",
++        "the {} font has no glyph for {ch} (U+{:04X}): choose a font with it with Load font… or Installed fonts…",
+         face.family,
+         u32::from(ch)
+     ))
+@@ -334,11 +327,7 @@ pub(crate) fn no_glyph_for(face: &CraftFont, ch: char) -> EditError {
+ 
+ /// This build has no Japanese face to draw replacement text with.
+ pub(super) fn no_japanese_font() -> EditError {
+-    EditError::Invalid(
+-        "this text needs PdfCraft's Japanese fallback font, which this build doesn't include \
+-         (official releases do; to build it in, set CRAFT_FONTS_DIR to a craft-fonts checkout)"
+-            .into(),
+-    )
++    EditError::Invalid("this text needs a Japanese font: choose one with Load font… or Installed fonts…".into())
+ }
+ 
+ /// The first of `faces` (best match first) that has a glyph for every one of `chars`, else the first.
+@@ -348,11 +337,7 @@ pub(crate) fn fallback_face<'a>(faces: &[&'a CraftFont], chars: &[char], has_gly
+ 
+ /// This build has no Hebrew face to draw replacement text with.
+ fn no_hebrew_font() -> EditError {
+-    EditError::Invalid(
+-        "this text needs PdfCraft's Hebrew fallback font (Noto Sans Hebrew), which this build doesn't include \
+-         (to build it in, set CRAFT_FONTS_DIR to a craft-fonts checkout that has it)"
+-            .into(),
+-    )
++    EditError::Invalid("this text needs a Hebrew font: choose one with Load font… or Installed fonts…".into())
+ }
+ 
+ /// The faces a Type 3 replacement may draw `text` with, best first. Text with Hebrew takes the
+diff --git a/crates/edit/src/text_regions/styled.rs b/crates/edit/src/text_regions/styled.rs
+index a1beb29..abb2bcf 100644
+--- a/crates/edit/src/text_regions/styled.rs
++++ b/crates/edit/src/text_regions/styled.rs
+@@ -181,7 +181,7 @@ impl CharacterPreparation<'_> {
+             let use_thai_outlines = if selected_resource == Some(thai_choice.as_str()) {
+                 let face = pdfcraft_fonts::document_thai_font().ok_or_else(|| {
+                     EditError::Invalid(format!(
+-                        "the bundled Thai font ({thai_choice}) is not in this build, which has no craft-fonts Thai face; load a complete Thai font or choose one the page lists"
++                        "the Thai font ({thai_choice}) isn't available here; load a complete Thai font or choose one the page lists"
+                     ))
+                 })?;
+                 if !covers_rows(face.bytes, span) {
+diff --git a/crates/fonts/src/shaped_text.rs b/crates/fonts/src/shaped_text.rs
+index c85de92..2d3b7f7 100644
+--- a/crates/fonts/src/shaped_text.rs
++++ b/crates/fonts/src/shaped_text.rs
+@@ -29,9 +29,7 @@ pub fn joins_previous(c: char) -> bool {
+ /// Why Thai text can't be drawn, for a message an agent or user can act on.
+ pub fn thai_message(e: GlyphError, text: &str) -> String {
+     match e {
+-        GlyphError::NoFont => "Thai text needs a Thai font, and this build has none; rebuild with CRAFT_FONTS_DIR pointing to a craft-fonts \
+-                               checkout with a Thai face"
+-            .into(),
++        GlyphError::NoFont => "Thai text can't be added here: no Thai font is available".into(),
+         GlyphError::Missing => format!("the Thai font can't show \"{text}\""),
+         GlyphError::TooComplex => "the Thai glyphs are too complex; use shorter text".into(),
+     }
+@@ -497,7 +495,7 @@ mod tests {
+             assert!(thai_message(GlyphError::NoFont, "").contains("this build has none"));
+             assert_eq!(thai_width("น้ำ", 10.0, |s, size| s.chars().count() as f64 * size), 30.0, "measured by the standard font");
+             assert_eq!(first_undrawable("ok\nชื่อ น้ำ"), Some('ช'));
+-            assert!(thai_refusal("ok\nน้ำ").is_some_and(|m| m.contains("CRAFT_FONTS_DIR")));
++            assert!(thai_refusal("ok\nน้ำ").is_some_and(|m| m.contains("font")));
+             return;
+         }
+         assert_eq!((first_undrawable("ชื่อ: น้ำ\nOK"), thai_refusal("ชื่อ: น้ำ")), (None, None));
+diff --git a/crates/forms/src/tests.rs b/crates/forms/src/tests.rs
+index 2ce0262..aed690f 100644
+--- a/crates/forms/src/tests.rs
++++ b/crates/forms/src/tests.rs
+@@ -1227,7 +1227,7 @@ fn thai_a_field_font_cannot_hold_is_drawn_from_the_thai_face() {
+     let thai = "ชื่อ: บุญฤทธิ์ น้ำฎู";
+     if pdfcraft_fonts::document_thai_font().is_none() {
+         let err = set_value(&mut doc, "name", &FieldValue::Text(thai.into())).unwrap_err();
+-        assert!(matches!(&err, FormError::Invalid(m) if m.contains("Thai") && m.contains("CRAFT_FONTS_DIR")), "{err}");
++        assert!(matches!(&err, FormError::Invalid(m) if m.contains("Thai") && m.contains("font")), "{err}");
+         assert_eq!(field(&fields(&doc), "name").value, ["Ada"]);
+         assert!(!need_appearances(&doc) && undrawn_fields(&doc).is_empty());
+         return;
+diff --git a/crates/ocr/src/lib.rs b/crates/ocr/src/lib.rs
+index aac95f1..92bbddd 100644
+--- a/crates/ocr/src/lib.rs
++++ b/crates/ocr/src/lib.rs
+@@ -47,7 +47,7 @@ pub const MAX_PIXELS: u32 = 64_000_000;
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum OcrError {
+-    #[error("the text recognition models are not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them)")]
++    #[error("text recognition isn't available right now")]
+     NoModels,
+     #[error("loading {0}: {1}")]
+     Load(String, String),
+@@ -848,7 +848,7 @@ mod tests {
+     #[test]
+     fn missing_models_message_is_for_end_users() {
+         let message = OcrError::NoModels.to_string();
+-        assert!(!message.contains("cargo") && message.contains("PDFCRAFT_MODELS"), "{message}");
++        assert!(!message.contains("cargo") && !message.contains("PDFCRAFT_MODELS"), "{message}");
+     }
+ 
+     /// End to end on rendered text, when the models are installed (`cargo xtask models`).
+diff --git a/crates/ui-egui/src/workflows/ocr_ui.rs b/crates/ui-egui/src/workflows/ocr_ui.rs
+index 91378d9..871b265 100644
+--- a/crates/ui-egui/src/workflows/ocr_ui.rs
++++ b/crates/ui-egui/src/workflows/ocr_ui.rs
+@@ -392,7 +392,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
+         // notice users know; Tesseract's reasons are catalog keys of their own.
+         let text = match d.engine {
+             pdfcraft_engine::ocr::EngineChoice::Tesseract => crate::i18n::t(&why).to_string(),
+-            _ => tl!("Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.")
++            _ => tl!("Text recognition isn't available right now.")
+                 .to_string(),
+         };
+         ui.label(egui::RichText::new(text).small().color(t.text_muted));

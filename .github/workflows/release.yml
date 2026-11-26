@@ -1,0 +1,61 @@
+# A tag <app>-v<upstream>-easi.<n> builds that app and publishes it as a GitHub Release,
+# which EASI's scripts/fetch-editors.mjs downloads (pinned by SHA-256). -easi.0 is a trial
+# and is published as a pre-release.
+name: release
+
+on:
+  push:
+    tags: ["*-v*-easi.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.tag.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          app="${TAG%%-v*}"
+          rest="${TAG#*-v}"
+          version="${rest%-easi.*}"
+          build="${rest##*-easi.}"
+          python3 - "$app" "$version" "$build" <<'PY'
+          import sys, tomllib
+          app, version, build = sys.argv[1:]
+          cfg = tomllib.load(open(f"apps/{app}/app.toml", "rb"))
+          want = (cfg["upstream"]["tag"], str(cfg["easi"]["build"]))
+          if want != (f"v{version}", build):
+              sys.exit(f"tag says v{version} easi.{build}, apps/{app}/app.toml says {want[0]} easi.{want[1]}")
+          PY
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: parse
+    uses: ./.github/workflows/build-app.yml
+    with:
+      app: ${{ needs.parse.outputs.app }}
+
+  publish:
+    needs: [parse, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.parse.outputs.app }}
+          path: out
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat out/*.sha256 > out/SHA256SUMS.txt
+          pre=""; case "$TAG" in *-easi.0) pre="--prerelease";; esac
+          gh release create "$TAG" out/*.zip out/SHA256SUMS.txt $pre \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "Built from the upstream tag in apps/${TAG%%-v*}/app.toml with the patches in apps/${TAG%%-v*}/patches. SHA-256: $(cut -d' ' -f1 out/*.sha256)"
