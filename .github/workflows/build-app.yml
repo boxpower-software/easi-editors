@@ -17,6 +17,12 @@ jobs:
       # A full app build (tests + release wasm) needs more disk than the runner leaves free.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      # The apps' UI tests render screenshots through wgpu: Mesa's software Vulkan gives the
+      # runner a GPU adapter (as upstream's CI does), and a CJK font serves the IME tests.
+      - name: Software GPU and fonts for the UI tests
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libvulkan1 mesa-vulkan-drivers fonts-noto-cjk
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
