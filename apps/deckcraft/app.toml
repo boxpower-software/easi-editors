@@ -6,7 +6,7 @@ tag = "v0.18.1"
 [easi]
 name = "EASI Slides"
 slug = "easi-slides"
-build = 0
+build = 1
 
 [brand]
 keep = []

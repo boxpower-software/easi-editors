@@ -1,0 +1,280 @@
+diff --git a/apps/cadcraft-web/src/host.rs b/apps/cadcraft-web/src/host.rs
+index dc9ba93..8981914 100644
+--- a/apps/cadcraft-web/src/host.rs
++++ b/apps/cadcraft-web/src/host.rs
+@@ -17,6 +17,9 @@
+ //!   make a file the document, so `saveAs` is always `false`.
+ //! - `cadcraft:dirty` whenever unsaved changes appear or go away, `cadcraft:failed` when the app
+ //!   couldn't start.
++//! - EASI CAD: `cadcraft:name` (from a `?host=parent` page): `{ name }`, the active drawing's file
++//!   name once the host knows or changes it ([`CadApp::take_host_name`]). Heard here, outside
++//!   `craft-web-host`, which ignores message types it doesn't know.
+ //!
+ //! In both host modes the app starts on the Start tab rather than an empty Drawing1, and the
+ //! host guards leaving the page.
+@@ -25,7 +28,11 @@ use std::cell::RefCell;
+ use std::rc::Rc;
+ 
+ use cadcraft_ui_egui::CadApp;
++use craft_web_host::Mode;
+ use craft_web_host::web::{FileData, Host, Message};
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen::closure::Closure;
++use web_sys::js_sys;
+ 
+ /// The app id in the host messages (`cadcraft:ready`).
+ const APP: &str = "cadcraft";
+@@ -41,6 +48,8 @@ thread_local! {
+ #[derive(Clone)]
+ pub struct Bridge {
+     host: Rc<Host>,
++    /// File names the host gave the active drawing since the last frame (`cadcraft:name`).
++    names: Rc<RefCell<Vec<String>>>,
+ }
+ 
+ impl Bridge {
+@@ -48,7 +57,7 @@ impl Bridge {
+     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
+     /// with downloads), or a parent on another origin.
+     pub fn connect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?) })
++        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), names: Rc::default() })
+     }
+ 
+     /// Make this the bridge [`deliver`] uses.
+@@ -73,6 +82,45 @@ impl Bridge {
+         });
+     }
+ 
++    /// EASI CAD: hear `cadcraft:name { name }` from the same-origin parent (`?host=parent` only),
++    /// as `craft-web-host` hears its own messages: this origin, from the parent window. The name
++    /// is taken on the next frame ([`Self::take_names`]).
++    pub fn listen_names(&self, ctx: &egui::Context) {
++        if self.host.mode() != Mode::Parent {
++            return;
++        }
++        let Some(window) = web_sys::window() else { return };
++        let (Ok(Some(parent)), Ok(origin)) = (window.parent(), window.location().origin()) else { return };
++        let (names, ctx, kind) = (self.names.clone(), ctx.clone(), format!("{APP}:name"));
++        let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
++            if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
++                return;
++            }
++            let data = event.data();
++            let field = |key: &str| js_sys::Reflect::get(&data, &key.into()).ok().and_then(|v| v.as_string());
++            if field("type").as_deref() != Some(kind.as_str()) {
++                return;
++            }
++            if let Some(name) = field("name") {
++                names.borrow_mut().push(name);
++                ctx.request_repaint();
++            }
++        });
++        if window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
++            on_message.forget();
++        }
++    }
++
++    /// Before each logic callback, after the drawings that arrived were opened: give the active
++    /// drawing the names the host sent, in order (one it can't take is ignored).
++    pub fn take_names(&self, app: &mut CadApp) {
++        for name in std::mem::take(&mut *self.names.borrow_mut()) {
++            if !app.take_host_name(&name) {
++                log::warn!("{APP}:name {name:?} was not taken: no drawing open, not a file name, or another format");
++            }
++        }
++    }
++
+     /// After each logic callback (including a hidden tab's): tell the host when unsaved changes
+     /// appear or go away. The crate does not repeat a state it already reported, so this is
+     /// idempotent.
+diff --git a/apps/cadcraft-web/src/main.rs b/apps/cadcraft-web/src/main.rs
+index 3d1c00d..db438ea 100644
+--- a/apps/cadcraft-web/src/main.rs
++++ b/apps/cadcraft-web/src/main.rs
+@@ -45,6 +45,10 @@ mod web {
+             // Background reads are consume-based and run on hidden ticks too. Dropped files are
+             // input and are read from `ui` only.
+             self.1.drain(&mut self.0);
++            // EASI CAD: file names the host gave the active drawing (`cadcraft:name`).
++            if let Some(bridge) = &self.2 {
++                bridge.take_names(&mut self.0);
++            }
+             self.0.system_animations = self.3.as_ref().map(|reduced| !reduced.matches());
+             self.0.logic(ctx);
+             let drawing = self.0.session.state().ok();
+@@ -198,6 +202,7 @@ mod web {
+                         }));
+                         let host = app_bridge.inspect(|bridge| {
+                             bridge.listen(inbox.clone());
++                            bridge.listen_names(&cc.egui_ctx);
+                             bridge.post_ready();
+                         });
+                         let reduced_motion = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
+diff --git a/crates/ui-egui/src/host_name.rs b/crates/ui-egui/src/host_name.rs
+new file mode 100644
+index 0000000..38981fd
+--- /dev/null
++++ b/crates/ui-egui/src/host_name.rs
+@@ -0,0 +1,149 @@
++//! EASI CAD: the host page names the active drawing's file (`cadcraft:name { name }`, heard by
++//! the web app's host bridge). EASI lets the user rename a new drawing after it is first saved
++//! ("Drawing1.dxf" kept as "Site plan.dxf"); the drawing then is that file, as if it had been
++//! opened from or saved to the host under that name: the title and tab show it and the next Save
++//! goes to it. Nothing else changes: no reload, no unsaved changes, undo history, selection and
++//! view kept.
++
++use crate::CadApp;
++
++/// The longest name taken (a file name's limit on common file systems).
++const MAX_NAME_CHARS: usize = 255;
++
++impl CadApp {
++    /// Make `name` the active drawing's file name. Ignored, returning `false`, when no drawing is
++    /// open (the Start tab), when `name` is no plain file name (empty, a path, control
++    /// characters, too long), or when its extension differs from the drawing's current file's
++    /// (the drawing's format is fixed, so an untitled, never-saved drawing takes none).
++    pub fn take_host_name(&mut self, name: &str) -> bool {
++        if !plain_file_name(name) {
++            return false;
++        }
++        let Ok(st) = self.session.state_mut() else { return false };
++        let current = st.path.as_deref().map(file_name).unwrap_or_else(|| st.title.clone());
++        if !same_extension(&current, name) {
++            return false;
++        }
++        // On the web a saved drawing's path is its file name; elsewhere keep its folder.
++        if let Some(path) = &st.path {
++            st.path = Some(std::path::Path::new(path).with_file_name(name).to_string_lossy().into_owned());
++        }
++        st.title = name.to_string();
++        true
++    }
++}
++
++fn plain_file_name(name: &str) -> bool {
++    !name.trim().is_empty()
++        && name.chars().count() <= MAX_NAME_CHARS
++        && !name.contains(['/', '\\'])
++        && !name.chars().any(char::is_control)
++        && name != "."
++        && name != ".."
++}
++
++fn extension(name: &str) -> Option<&str> {
++    std::path::Path::new(name).extension()?.to_str().filter(|e| !e.is_empty())
++}
++
++fn same_extension(current: &str, name: &str) -> bool {
++    matches!((extension(current), extension(name)), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
++}
++
++fn file_name(path: &str) -> String {
++    std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::cell::RefCell;
++    use std::rc::Rc;
++
++    use cadcraft_engine::Session;
++    use serde_json::json;
++
++    use crate::{CadApp, Services};
++
++    /// A new drawing whose save dialog records what it was asked and answers nothing.
++    fn app() -> (CadApp, Rc<RefCell<Vec<String>>>) {
++        let asked = Rc::new(RefCell::new(Vec::new()));
++        let log = Rc::clone(&asked);
++        let services = Services {
++            pick_save: Some(Box::new(move |name: &str| {
++                log.borrow_mut().push(name.to_string());
++                None
++            })),
++            ..Services::default()
++        };
++        (CadApp::new(Session::new(), services), asked)
++    }
++
++    /// What a save to the host does to the drawing (the engine's `commit_save` on the web, where
++    /// the path is the file name the host was handed).
++    fn saved_to_host(app: &mut CadApp, name: &str) {
++        let st = app.session.state_mut().unwrap();
++        st.saved = st.drawing().clone();
++        st.path = Some(name.to_string());
++        st.title = name.to_string();
++    }
++
++    #[test]
++    fn the_host_renames_a_new_drawing_saved_as_drawing1() {
++        let (mut app, asked) = app();
++        assert_eq!(app.session.state().unwrap().title, "Drawing1");
++        // Untitled and never saved: no format yet, so no name is taken.
++        assert!(!app.take_host_name("Site plan.dxf"));
++        assert_eq!(app.session.state().unwrap().title, "Drawing1");
++
++        saved_to_host(&mut app, "Drawing1.dxf");
++        app.run("line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
++        let st = app.session.state().unwrap();
++        let (undo, revision, dirty) = (st.undo.len(), st.revision, st.is_dirty());
++        assert!(dirty && undo > 0);
++
++        assert!(app.take_host_name("Site plan.dxf"));
++        let st = app.session.state().unwrap();
++        assert_eq!(st.title, "Site plan.dxf");
++        assert_eq!(st.path.as_deref(), Some("Site plan.dxf"), "the next Save stores the drawing under this name");
++        assert_eq!((st.undo.len(), st.revision, st.is_dirty()), (undo, revision, dirty), "nothing else changes");
++
++        // A plain Save goes to the drawing's file, not the Save As dialog (the web bridge then
++        // posts `save { name: "Site plan.dxf", saveAs: false }`).
++        let _ = app.run("qsave", json!(null));
++        assert!(asked.borrow().is_empty(), "Save asked for a name: {:?}", asked.borrow());
++
++        // A clean drawing stays clean.
++        saved_to_host(&mut app, "Site plan.dxf");
++        assert!(app.take_host_name("Site plan B.DXF"));
++        let st = app.session.state().unwrap();
++        assert_eq!(st.title, "Site plan B.DXF");
++        assert!(!st.is_dirty());
++    }
++
++    #[test]
++    fn a_name_of_another_format_or_no_plain_name_is_ignored() {
++        let (mut app, _) = app();
++        saved_to_host(&mut app, "Drawing1.dxf");
++        for name in ["Site plan.dwg", "Site plan", "", "  ", "a/b.dxf", "a\\b.dxf", "..", "x\n.dxf"] {
++            assert!(!app.take_host_name(name), "took {name:?}");
++        }
++        assert_eq!(app.session.state().unwrap().title, "Drawing1.dxf");
++        assert_eq!(app.session.state().unwrap().path.as_deref(), Some("Drawing1.dxf"));
++    }
++
++    #[test]
++    fn a_drawing_opened_by_name_is_renamed_and_save_keeps_the_name() {
++        let (mut app, _) = app();
++        // Opened from the host's bytes: a name, no path.
++        app.session.state_mut().unwrap().title = "SLD.dwg".into();
++        assert!(app.take_host_name("SLD Rev B.dwg"));
++        let st = app.session.state().unwrap();
++        assert_eq!((st.title.as_str(), st.path.as_deref()), ("SLD Rev B.dwg", None));
++    }
++
++    #[test]
++    fn no_drawing_open_takes_no_name() {
++        let mut app = CadApp::new(Session::empty(), Services::default());
++        assert!(!app.take_host_name("Site plan.dxf"));
++    }
++}
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index ba3840a..fb3119d 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod fault;
+ // The Find and Replace window behind the FIND command.
+ pub mod finddlg;
+ pub mod hatchdlg;
++pub mod host_name;
+ mod data_names;
+ mod mtext_editor;
+ mod panel_state;

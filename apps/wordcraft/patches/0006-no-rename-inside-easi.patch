@@ -1,0 +1,76 @@
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 16c4237..3ee0ff9 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -28,6 +28,11 @@ impl WordApp {
+     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
+     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
+     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
++        // The page that keeps the files names them (see `widgets::enabled`): the palette and
++        // scripts can't rename the document under it either.
++        if id == "file.rename" && self.services.host_save.is_some() {
++            return Err(tl!("The page that keeps this file names it: rename it there.").to_string());
++        }
+         // Comment text still being typed is written first, so a save or export has it and a
+         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
+         // part of it: saving and exporting go on without it (the refusal stays on the status
+diff --git a/crates/ui-egui/src/app/host_name.rs b/crates/ui-egui/src/app/host_name.rs
+index 469cf9a..8787d37 100644
+--- a/crates/ui-egui/src/app/host_name.rs
++++ b/crates/ui-egui/src/app/host_name.rs
+@@ -97,4 +97,17 @@ mod tests {
+         assert!(!a.take_host_name("Scope of work.docx"));
+         assert_eq!(a.session.path, None);
+     }
++
++    /// The page names the file (EASI's Save dialog and EASI Drive's Rename): Word's own
++    /// Rename is off, so the two never disagree, and only the page's `name` renames it.
++    #[test]
++    fn a_hosted_document_is_renamed_by_the_page_only() {
++        let (mut a, _) = hosted();
++        a.run("file.save", json!({})).unwrap();
++        let before = a.session.path.clone();
++        assert!(!crate::widgets::enabled(&a, "file.rename"));
++        assert!(a.run("file.rename", json!({"name": "Elsewhere.docx"})).is_err());
++        assert_eq!(a.session.path, before);
++        assert!(a.take_host_name("Scope of work.docx"));
++    }
+ }
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index 7b3beb1..a02cab1 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -431,10 +431,13 @@ pub fn title_bar(app: &mut WordApp, ui: &mut Ui) {
+             let w = text_width(ui.painter(), &shown, &font, track, t.text);
+             if available > 24.0 {
+                 let rect = Rect::from_center_size(pos2(cx, full.center().y), vec2(w + 8.0, control_h));
+-                let response = ui.interact(rect, ui.scope_id().with("document_name"), Sense::click()).on_hover_text(tl!("Rename Document"));
+-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
+-                if response.clicked() {
+-                    let _ = app.run("file.rename", json!({}));
++                // Not a button when the page that keeps the files names them (`widgets::enabled`).
++                if crate::widgets::enabled(app, "file.rename") {
++                    let response = ui.interact(rect, ui.scope_id().with("document_name"), Sense::click()).on_hover_text(tl!("Rename Document"));
++                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
++                    if response.clicked() {
++                        let _ = app.run("file.rename", json!({}));
++                    }
+                 }
+ 
+                 paint_text(
+diff --git a/crates/ui-egui/src/widgets/buttons.rs b/crates/ui-egui/src/widgets/buttons.rs
+index 237f981..040716c 100644
+--- a/crates/ui-egui/src/widgets/buttons.rs
++++ b/crates/ui-egui/src/widgets/buttons.rs
+@@ -20,6 +20,11 @@ pub const LABEL_LINE_H: f32 = 14.0;
+ 
+ /// Whether a command exists and is enabled.
+ pub fn enabled(app: &WordApp, id: &str) -> bool {
++    // A page that keeps the files names them (EASI: its Save dialog and EASI Drive's
++    // Rename), and tells the app with a `name` message; renaming here would disagree.
++    if id == "file.rename" && app.services.host_save.is_some() {
++        return false;
++    }
+     // No document open (#1129): only what opens one, Help and the settings.
+     if !app.has_document() && !crate::works_without_document(id) {
+         return false;

@@ -1,0 +1,267 @@
+diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
+index 4a7193b..e2f7a70 100644
+--- a/apps/gridcraft-web/src/host.rs
++++ b/apps/gridcraft-web/src/host.rs
+@@ -18,6 +18,9 @@
+ //!   document, so `saveAs` is always `false`.
+ //! - `gridcraft:dirty` whenever unsaved changes appear or go away, `gridcraft:failed` when the
+ //!   app couldn't start.
++//! - EASI Sheets: `gridcraft:name` (from a `?host=parent` page): `{ name }`, the active workbook's
++//!   file name once the host knows or changes it ([`SheetApp::take_host_name`]). Heard here,
++//!   outside `craft-web-host`, which ignores message types it doesn't know.
+ //!
+ //! In both host modes the page starts with an empty workbook instead of a sample, saves and PDF
+ //! exports are handed to the page rather than downloaded, and `?author=` names the user for new
+@@ -26,8 +29,11 @@
+ use std::cell::RefCell;
+ use std::rc::Rc;
+ 
++use craft_web_host::Mode;
+ use craft_web_host::web::{FileData, Host, Message};
+ use gridcraft_ui_egui::{Inbox, Services, SheetApp};
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen::closure::Closure;
+ 
+ use crate::hostmode::open_name;
+ 
+@@ -48,6 +54,8 @@ pub struct Bridge {
+     host: Rc<Host>,
+     /// Names of the files handed to the host since the last frame.
+     saved: Rc<RefCell<Vec<String>>>,
++    /// File names the host gave the active workbook since the last frame (`gridcraft:name`).
++    names: Rc<RefCell<Vec<String>>>,
+ }
+ 
+ impl Bridge {
+@@ -55,12 +63,13 @@ impl Bridge {
+     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
+     /// with downloads), or a parent on another origin.
+     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), saved: Rc::default() })
++        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), saved: Rc::default(), names: Rc::default() })
+     }
+ 
+     /// Send saved and exported files to the host instead of downloading them, and hear files
+     /// from it.
+     pub fn connect(&self, services: &mut Services, inbox: Inbox, ctx: egui::Context) {
++        self.listen_names(&ctx);
+         self.listen(inbox, ctx);
+         let bridge = self.clone();
+         services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
+@@ -70,6 +79,45 @@ impl Bridge {
+         }));
+     }
+ 
++    /// EASI Sheets: hear `gridcraft:name { name }` from the same-origin parent (`?host=parent`
++    /// only), as `craft-web-host` hears its own messages: this origin, from the parent window.
++    /// The name is taken on the next frame ([`Self::take_names`]).
++    fn listen_names(&self, ctx: &egui::Context) {
++        if self.host.mode() != Mode::Parent {
++            return;
++        }
++        let Some(window) = web_sys::window() else { return };
++        let (Ok(Some(parent)), Ok(origin)) = (window.parent(), window.location().origin()) else { return };
++        let (names, ctx, kind) = (self.names.clone(), ctx.clone(), format!("{APP}:name"));
++        let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
++            if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
++                return;
++            }
++            let data = event.data();
++            let field = |key: &str| js_sys::Reflect::get(&data, &key.into()).ok().and_then(|v| v.as_string());
++            if field("type").as_deref() != Some(kind.as_str()) {
++                return;
++            }
++            if let Some(name) = field("name") {
++                names.borrow_mut().push(name);
++                ctx.request_repaint();
++            }
++        });
++        if window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
++            on_message.forget();
++        }
++    }
++
++    /// After the app's logic each frame (so a workbook the host just sent is open): give the
++    /// active workbook the names the host sent, in order (one it can't take is ignored).
++    pub fn take_names(&self, app: &mut SheetApp) {
++        for name in std::mem::take(&mut *self.names.borrow_mut()) {
++            if !app.take_host_name(&name) {
++                log::warn!("{APP}:name {name:?} was not taken: no workbook open, not a file name, or another format");
++            }
++        }
++    }
++
+     /// `?author=`: the host's name for the user signs new notes and comments.
+     pub fn set_author(app: &mut SheetApp, author: &str) {
+         let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index 48a184c..de1cebf 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -158,6 +158,10 @@ impl eframe::App for WebShell {
+             });
+         }
+         self.app.logic(ctx);
++        // EASI Sheets: file names the host gave the active workbook (`gridcraft:name`).
++        if let Some(bridge) = &self.bridge {
++            bridge.take_names(&mut self.app);
++        }
+         // Store changed preferences straight away: a reload or closed tab runs no exit code (#1562).
+         let changed = self.prefs.changed(&self.app);
+         if !changed.is_empty() {
+diff --git a/crates/ui-egui/src/host_name.rs b/crates/ui-egui/src/host_name.rs
+new file mode 100644
+index 0000000..a112273
+--- /dev/null
++++ b/crates/ui-egui/src/host_name.rs
+@@ -0,0 +1,138 @@
++//! EASI Sheets: the host page names the active workbook's file (`gridcraft:name { name }`, heard
++//! by the web app's host bridge). EASI lets the user rename a new workbook after it is first saved
++//! ("Book1.xlsx" kept as "Budget.xlsx"); the workbook then is that file, as if it had been opened
++//! from or saved to the host under that name: the title bar shows it and the next Save goes to it.
++//! Nothing else changes: no reload, no unsaved changes, undo history, selection and view kept.
++
++use crate::SheetApp;
++
++/// The longest name taken (a file name's limit on common file systems).
++const MAX_NAME_CHARS: usize = 255;
++
++impl SheetApp {
++    /// Make `name` the active workbook's file name. Ignored, returning `false`, when no workbook
++    /// is open, when `name` is no plain file name (empty, a path, control characters, too long),
++    /// or when its extension differs from the workbook's current file's (the workbook's format is
++    /// fixed, so an untitled, never-saved workbook takes none).
++    pub fn take_host_name(&mut self, name: &str) -> bool {
++        if !plain_file_name(name) {
++            return false;
++        }
++        let Some(doc) = self.session.active_mut() else { return false };
++        if !same_extension(&doc.display_title(), name) {
++            return false;
++        }
++        // On the web a workbook has no path; elsewhere keep its folder.
++        if let Some(path) = &doc.path {
++            doc.path = Some(std::path::Path::new(path).with_file_name(name).to_string_lossy().into_owned());
++        }
++        doc.title = name.to_string();
++        true
++    }
++}
++
++fn plain_file_name(name: &str) -> bool {
++    !name.trim().is_empty()
++        && name.chars().count() <= MAX_NAME_CHARS
++        && !name.contains(['/', '\\'])
++        && !name.chars().any(char::is_control)
++        && name != "."
++        && name != ".."
++}
++
++fn extension(name: &str) -> Option<&str> {
++    std::path::Path::new(name).extension()?.to_str().filter(|e| !e.is_empty())
++}
++
++fn same_extension(current: &str, name: &str) -> bool {
++    matches!((extension(current), extension(name)), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::cell::RefCell;
++    use std::rc::Rc;
++
++    use gridcraft_engine::Session;
++    use serde_json::json;
++
++    use crate::{Services, SheetApp};
++
++    /// A new workbook in the web build: saves hand the file over (`download`), recorded here.
++    fn app() -> (SheetApp, Rc<RefCell<Vec<String>>>) {
++        let handed = Rc::new(RefCell::new(Vec::new()));
++        let log = Rc::clone(&handed);
++        let services = Services { download: Some(Box::new(move |name: &str, _: &[u8]| log.borrow_mut().push(name.to_string()))), ..Services::default() };
++        let mut session = Session::new();
++        session.new_workbook();
++        (SheetApp::new(session, services), handed)
++    }
++
++    /// A plain Save (Cmd+S), as the ribbon and keyboard run it.
++    fn save(app: &mut SheetApp) {
++        app.run("file.save", json!({})).unwrap();
++        app.after_engine();
++    }
++
++    /// What the web bridge does once a workbook was handed to the host (`Bridge::sync`).
++    fn saved_to_host(app: &mut SheetApp, name: &str) {
++        let doc = app.session.active_mut().unwrap();
++        doc.saved = doc.wb.clone();
++        if doc.path.is_none() {
++            doc.title = name.to_string();
++        }
++    }
++
++    #[test]
++    fn the_host_renames_a_new_workbook_saved_as_book1() {
++        let (mut app, handed) = app();
++        assert_eq!(app.session.active().unwrap().display_title(), "Book1");
++        // Untitled and never saved: no format yet, so no name is taken.
++        assert!(!app.take_host_name("Budget.xlsx"));
++
++        save(&mut app);
++        assert_eq!(*handed.borrow(), ["Book1.xlsx"]);
++        saved_to_host(&mut app, "Book1.xlsx");
++
++        app.run("cell.set", json!({"cell": "A1", "input": "42"})).unwrap();
++        let doc = app.session.active().unwrap();
++        let (undo, revision, selection) = (doc.undo.len(), doc.revision, doc.selection.clone());
++        assert!(doc.is_dirty() && undo > 0);
++
++        assert!(app.take_host_name("Site plan.xlsx"));
++        let doc = app.session.active().unwrap();
++        assert_eq!(doc.display_title(), "Site plan.xlsx");
++        assert!(doc.is_dirty(), "unsaved changes stay unsaved");
++        assert_eq!((doc.undo.len(), doc.revision, doc.selection.clone()), (undo, revision, selection), "nothing else changes");
++
++        // The next plain Save hands the workbook over under its new name (the web bridge posts
++        // `save { name: "Site plan.xlsx", saveAs: false }`).
++        save(&mut app);
++        assert_eq!(*handed.borrow(), ["Book1.xlsx", "Site plan.xlsx"]);
++
++        // A clean workbook stays clean.
++        saved_to_host(&mut app, "Site plan.xlsx");
++        assert!(app.take_host_name("Site plan B.XLSX"));
++        let doc = app.session.active().unwrap();
++        assert_eq!(doc.display_title(), "Site plan B.XLSX");
++        assert!(!doc.is_dirty());
++    }
++
++    #[test]
++    fn a_name_of_another_format_or_no_plain_name_is_ignored() {
++        let (mut app, _) = app();
++        saved_to_host(&mut app, "Book1.xlsx");
++        for name in ["Budget.csv", "Budget", "", "  ", "a/b.xlsx", "a\\b.xlsx", "..", "x\n.xlsx"] {
++            assert!(!app.take_host_name(name), "took {name:?}");
++        }
++        assert_eq!(app.session.active().unwrap().display_title(), "Book1.xlsx");
++    }
++
++    #[test]
++    fn no_workbook_open_takes_no_name() {
++        let mut app = SheetApp::new(Session::new(), Services::default());
++        if app.session.active().is_none() {
++            assert!(!app.take_host_name("Budget.xlsx"));
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index f2bcf3c..91bd31a 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -37,6 +37,7 @@ pub mod formula_bar;
+ mod formula_locale;
+ pub mod function_library;
+ pub mod grid;
++pub mod host_name;
+ pub mod i18n;
+ pub mod icons;
+ pub mod keymap;

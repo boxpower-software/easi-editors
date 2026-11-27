@@ -1,0 +1,361 @@
+diff --git a/apps/pdfcraft-web/src/main.rs b/apps/pdfcraft-web/src/main.rs
+index a168b27..1a3f578 100644
+--- a/apps/pdfcraft-web/src/main.rs
++++ b/apps/pdfcraft-web/src/main.rs
+@@ -63,6 +63,7 @@ fn main() {
+                             app.comment_prefs.author = author.chars().take(200).collect();
+                         }
+                         bridge.listen(app.startup_inbox.clone(), cc.egui_ctx.clone());
++                        bridge.listen_for_names(app.host_names.clone(), cc.egui_ctx.clone());
+                         app.host_save = Some(bridge.save_fn());
+                         app.host_dirty = Some(bridge.dirty_fn());
+                         bridge.post_ready();
+@@ -147,6 +148,11 @@ fn app_canvas() -> Option<web_sys::HtmlCanvasElement> {
+ ///   the file (and reports its own errors).
+ /// - `pdfcraft:dirty` whenever unsaved work appears or goes away, `pdfcraft:failed` when the app
+ ///   couldn't start.
++/// - `pdfcraft:name` (from the parent, EASI's own message, not `craft-web-host`'s): `{ name }`, the
++///   active document's file's new name, once the page stored a new PDF under another name or the
++///   user renamed the file there. The tab and title show it and the next Save sends it; nothing
++///   is reloaded or marked changed. A name that is empty, a path, or of another type than the
++///   document's file is ignored, as it is with no document open.
+ #[cfg(target_arch = "wasm32")]
+ mod host {
+     use std::rc::Rc;
+@@ -194,6 +200,38 @@ mod host {
+             });
+         }
+ 
++        /// Hear `pdfcraft:name` from the same-origin parent (`?host=parent` only) and queue it for
++        /// the next frame. `craft-web-host` ignores message types it doesn't know, so EASI's own
++        /// message gets its own listener, with the same checks the crate makes (this origin, the
++        /// parent window).
++        pub fn listen_for_names(&self, names: pdfcraft_ui_egui::NameInbox, ctx: egui::Context) {
++            use eframe::wasm_bindgen::{JsCast, closure::Closure};
++            if self.host.mode() != craft_web_host::Mode::Parent {
++                return;
++            }
++            let Some(window) = web_sys::window() else { return };
++            let (Ok(Some(parent)), Ok(origin)) = (window.parent(), window.location().origin()) else { return };
++            let kind = format!("{APP}:name");
++            let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
++                if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
++                    return;
++                }
++                let data = event.data();
++                let field = |key: &str| js_sys::Reflect::get(&data, &key.into()).ok().and_then(|v| v.as_string());
++                if field("type").as_deref() != Some(kind.as_str()) {
++                    return;
++                }
++                let Some(name) = field("name") else { return };
++                if let Ok(mut q) = names.lock() {
++                    q.push(name);
++                }
++                ctx.request_repaint();
++            });
++            if window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
++                on_message.forget();
++            }
++        }
++
+         pub fn save_fn(&self) -> pdfcraft_ui_egui::HostSaveFn {
+             let host = self.host.clone();
+             Box::new(move |name: &str, bytes: &[u8], save_as: bool| host.post_save(name, bytes, None, save_as))
+diff --git a/crates/engine/src/session/save.rs b/crates/engine/src/session/save.rs
+index ec0033d..74bb7c3 100644
+--- a/crates/engine/src/session/save.rs
++++ b/crates/engine/src/session/save.rs
+@@ -61,6 +61,14 @@ impl Session {
+         pdfcraft_render::check_pages(bytes.clone(), doc.password.as_deref(), doc.info.pages.len()).map_err(|e| EditError::Reopen(e.to_string()))
+     }
+ 
++    /// Name document `id`'s file `name` (a bare file name), as the page that keeps its files
++    /// calls it now. Only the name changes: not a change to the document, no undo step, the
++    /// path (if any) stays.
++    pub fn set_file_name(&mut self, id: DocId, name: &str) -> Result<(), EditError> {
++        self.doc_mut(id)?.name = name.to_string();
++        Ok(())
++    }
++
+     /// Record a successful save of `bytes` (to `path`, if any): rebase editing on the saved file
+     /// so the next save appends only newer edits. Undo history is kept.
+     pub fn mark_saved(&mut self, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> Result<(), EditError> {
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 3a1d678..1728c49 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -200,6 +200,7 @@ impl PdfCraftApp {
+             os_events: None,
+             host_save: None,
+             host_dirty: None,
++            host_names: Default::default(),
+             close_request: None,
+             save_prompt_button: Default::default(),
+             save_prompt_seen: false,
+@@ -690,6 +691,10 @@ impl PdfCraftApp {
+         for (name, e) in failed {
+             self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", &e)]);
+         }
++        let names: Vec<String> = self.host_names.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
++        for name in names {
++            self.rename_from_host(&name);
++        }
+         let os_events = self.os_events.as_mut().map(|poll| poll()).unwrap_or_default();
+         for e in os_events {
+             match e {
+diff --git a/crates/ui-egui/src/editing/save.rs b/crates/ui-egui/src/editing/save.rs
+index 77eb9c2..fbccf81 100644
+--- a/crates/ui-egui/src/editing/save.rs
++++ b/crates/ui-egui/src/editing/save.rs
+@@ -91,6 +91,10 @@ impl PdfCraftApp {
+         // the dialog's default is not the redacted file.
+         let name = if unredacted && !redacted { unredacted_file_name(&name) } else { name };
+         let target = if not_delivered || unredacted { SaveTarget::As } else { target };
++        #[cfg(all(test, not(target_arch = "wasm32")))]
++        if self.host_save.is_some() {
++            return self.deliver_save(index, id, name, target, after);
++        }
+         #[cfg(not(target_arch = "wasm32"))]
+         {
+             let doc_path = path.clone();
+@@ -125,53 +129,81 @@ impl PdfCraftApp {
+         #[cfg(target_arch = "wasm32")]
+         {
+             let _ = path;
+-            if !self.flatten_fill_sign_for_save(id) {
++            self.deliver_save(index, id, name, target, after)
++        }
++    }
++
++    /// The embedding page named the active document's file `name` (`pdfcraft:name`): it stored
++    /// a new PDF under another name, or the user renamed the file there. The tab and the title
++    /// show it and the next Save sends it, as for a file the page sent under that name. Nothing
++    /// else changes: no reload, unsaved changes and undo stay. Ignored with no document open, and
++    /// for a name that is empty, a path, or of another type than the document's file. Returns
++    /// whether it was taken.
++    pub fn rename_from_host(&mut self, name: &str) -> bool {
++        fn ext(n: &str) -> Option<String> {
++            std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
++        }
++        let Some(id) = self.active.and_then(|i| self.views.get(i)).map(|v| v.id) else { return false };
++        let Some(own) = self.session.get(id).map(|d| d.name.clone()) else { return false };
++        if name.is_empty() || name.contains(['/', '\\']) || ext(name).is_none() || ext(name) != ext(&own) {
++            return false;
++        }
++        self.session.set_file_name(id, name).is_ok()
++    }
++
++    /// The web build's Save: hand the bytes to the embedding page (`host_save`) or download them.
++    /// Desktop tests reach it by setting `host_save`, which only the web build sets otherwise.
++    #[cfg(any(target_arch = "wasm32", test))]
++    fn deliver_save(&mut self, index: usize, id: pdfcraft_engine::DocId, name: String, target: SaveTarget, after: impl FnOnce(&mut Self)) -> bool {
++        if !self.flatten_fill_sign_for_save(id) {
++            return false;
++        }
++        self.run_document_actions(id, pdfcraft_engine::js::DocumentScriptEvent::WillSave);
++        let bytes = match self.session.save_bytes(id) {
++            Ok(b) => b,
++            Err(e) => {
++                self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
+                 return false;
+             }
+-            self.run_document_actions(id, pdfcraft_engine::js::DocumentScriptEvent::WillSave);
+-            let bytes = match self.session.save_bytes(id) {
+-                Ok(b) => b,
+-                Err(e) => {
+-                    self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
+-                    return false;
+-                }
+-            };
+-            // An embedding page that asked for saves (`?host=parent`) gets the bytes; otherwise
+-            // the browser downloads them.
+-            let to_host = self.host_save.is_some();
+-            let delivered = match &self.host_save {
+-                Some(save) => save(&name, &bytes, matches!(target, SaveTarget::As)),
+-                None => download(&name, &bytes),
+-            };
+-            match delivered {
+-                Ok(()) => {
+-                    // As the native save does: what was saved isn't asked about again (#2149).
+-                    if self.session.mark_saved(id, bytes, None).is_ok() {
+-                        self.placed_signatures.remove(&id);
+-                    }
+-                    if let Some(doc) = self.session.get(id)
+-                        && let Some(view) = self.views.get_mut(index)
+-                    {
+-                        view.document_changed(&doc.info);
+-                        // `redactions_applied` stays set: the document keeps its name here, so
+-                        // later downloads are named after the redacted copy too.
+-                        view.redactions_downloaded = view.redactions_applied;
+-                    }
+-                    // The host reports where the file went (and any failure) itself.
+-                    if !to_host {
+-                        self.notify_fmt("Downloaded {name}", &[("name", &name)]);
+-                    }
+-                    after(self);
+-                    true
++        };
++        // An embedding page that asked for saves (`?host=parent`) gets the bytes; otherwise
++        // the browser downloads them.
++        let to_host = self.host_save.is_some();
++        let delivered = match &self.host_save {
++            Some(save) => save(&name, &bytes, matches!(target, SaveTarget::As)),
++            #[cfg(target_arch = "wasm32")]
++            None => download(&name, &bytes),
++            #[cfg(not(target_arch = "wasm32"))]
++            None => Err("no page to save to".to_string()),
++        };
++        match delivered {
++            Ok(()) => {
++                // As the native save does: what was saved isn't asked about again (#2149).
++                if self.session.mark_saved(id, bytes, None).is_ok() {
++                    self.placed_signatures.remove(&id);
+                 }
+-                Err(e) if to_host => {
+-                    self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e)]);
+-                    false
++                if let Some(doc) = self.session.get(id)
++                    && let Some(view) = self.views.get_mut(index)
++                {
++                    view.document_changed(&doc.info);
++                    // `redactions_applied` stays set: the document keeps its name here, so
++                    // later downloads are named after the redacted copy too.
++                    view.redactions_downloaded = view.redactions_applied;
+                 }
+-                Err(e) => {
+-                    self.notify_fmt("Couldn't download {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
+-                    false
++                // The host reports where the file went (and any failure) itself.
++                if !to_host {
++                    self.notify_fmt("Downloaded {name}", &[("name", &name)]);
+                 }
++                after(self);
++                true
++            }
++            Err(e) if to_host => {
++                self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e)]);
++                false
++            }
++            Err(e) => {
++                self.notify_fmt("Couldn't download {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
++                false
+             }
+         }
+     }
+diff --git a/crates/ui-egui/src/editing/tests.rs b/crates/ui-egui/src/editing/tests.rs
+index 1f205ae..e36c316 100644
+--- a/crates/ui-egui/src/editing/tests.rs
++++ b/crates/ui-egui/src/editing/tests.rs
+@@ -499,3 +499,75 @@ fn recolouring_print_ink_text_in_its_box_drops_the_ink_without_an_empty_step() {
+     let finished = finish(&mut app);
+     assert!(finished.is_none(), "an empty Undo step: {finished:?}");
+ }
++
++/// What Save handed the embedding page: (name, Save As).
++type HostSaves = std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>;
++
++/// The app as the web build runs it inside a page that keeps the files (`?host=parent`), with a
++/// new PDF from Create ▸ Blank page (named `Untitled.pdf`) open.
++fn hosted_new_pdf() -> (crate::PdfCraftApp, HostSaves) {
++    let saves: HostSaves = Default::default();
++    let mut app = crate::PdfCraftApp::new();
++    app.set_option("language", "en").unwrap();
++    let got = saves.clone();
++    app.host_save = Some(Box::new(move |name: &str, _: &[u8], save_as: bool| {
++        got.borrow_mut().push((name.to_string(), save_as));
++        Ok(())
++    }));
++    app.create_blank();
++    (app, saves)
++}
++
++fn rotate(app: &mut crate::PdfCraftApp) {
++    assert!(app.apply_edit(pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
++}
++
++/// The page stored a new PDF under another name (`pdfcraft:name`): that name is the document's
++/// file from then on. The bug this prevents: the tab kept "Untitled" and the next Save went back
++/// under the old name.
++#[test]
++fn a_name_from_the_page_becomes_the_file() {
++    let (mut app, saves) = hosted_new_pdf();
++    let id = app.views[0].id;
++    rotate(&mut app);
++    assert!(app.save_active(SaveTarget::InPlace));
++    rotate(&mut app);
++    let undo = app.session.get(id).unwrap().undo_depth();
++    assert!(app.rename_from_host("Client brief.pdf"));
++    let doc = app.session.get(id).unwrap();
++    assert_eq!(doc.name, "Client brief.pdf");
++    assert!(doc.dirty, "the edit since the save is still unsaved");
++    assert_eq!(doc.undo_depth(), undo, "undo kept");
++    assert_eq!(crate::canvas::tab_label(&app, 0).as_deref(), Some("Client brief.pdf"));
++    assert!(app.save_active(SaveTarget::InPlace));
++    assert!(!app.session.get(id).unwrap().dirty);
++    let want = [("Untitled.pdf".to_string(), false), ("Client brief.pdf".to_string(), false)];
++    assert_eq!(*saves.borrow(), want);
++}
++
++/// A rename of a saved document leaves it saved; the extension may differ in case only.
++#[test]
++fn a_name_from_the_page_does_not_mark_the_document_changed() {
++    let (mut app, _) = hosted_new_pdf();
++    assert!(app.session.get(app.views[0].id).unwrap().dirty, "a created PDF starts unsaved");
++    assert!(app.save_active(SaveTarget::InPlace));
++    assert!(app.rename_from_host("SCAN.PDF"));
++    let doc = app.session.get(app.views[0].id).unwrap();
++    assert!(!doc.dirty);
++    assert_eq!(doc.name, "SCAN.PDF");
++}
++
++/// A name of another type, a path or an empty name is ignored, and so is any name with no
++/// document open.
++#[test]
++fn a_name_from_the_page_that_does_not_fit_is_ignored() {
++    let mut empty = crate::PdfCraftApp::new();
++    assert!(!empty.rename_from_host("a.pdf"), "no document open");
++    let (mut app, saves) = hosted_new_pdf();
++    for name in ["notes.txt", "brief.pdf.docx", "brief", "", "a/b.pdf", "a\\b.pdf"] {
++        assert!(!app.rename_from_host(name), "{name:?}");
++    }
++    assert_eq!(app.session.get(app.views[0].id).unwrap().name, "Untitled.pdf");
++    assert!(app.save_active(SaveTarget::InPlace));
++    assert_eq!(*saves.borrow(), [("Untitled.pdf".to_string(), false)]);
++}
+diff --git a/crates/ui-egui/src/hooks.rs b/crates/ui-egui/src/hooks.rs
+index 3499ca7..8285fdb 100644
+--- a/crates/ui-egui/src/hooks.rs
++++ b/crates/ui-egui/src/hooks.rs
+@@ -5,6 +5,10 @@ pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+ /// `(name, error)`, reported to the user on the next frame (#173).
+ pub type FailedInbox = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+ 
++/// New file names for the active document from the page embedding PdfCraft (web,
++/// `pdfcraft:name`), applied on the next frame ([`crate::PdfCraftApp::rename_from_host`]).
++pub type NameInbox = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
++
+ /// A request the operating system sends the running app, outside its window: on macOS, Finder
+ /// double-clicks, Open With and drops on the Dock icon arrive as Apple events, not arguments.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index a692522..69ab29a 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -132,7 +132,7 @@ use dialogs::protect;
+ use dialogs::standards_ui;
+ use dialogs::word_count_ui;
+ pub use home::folders_ui;
+-pub use hooks::{FailedInbox, HostDirtyFn, HostSaveFn, Inbox, OsEvent, OsEventsFn};
++pub use hooks::{FailedInbox, HostDirtyFn, HostSaveFn, Inbox, NameInbox, OsEvent, OsEventsFn};
+ use menus::tab_context;
+ use panels::all_tools_ui;
+ use panels::comments_panel;
+@@ -566,6 +566,8 @@ pub struct PdfCraftApp {
+     pub host_save: Option<HostSaveFn>,
+     /// Reports unsaved work, or an open OCR review, to the embedding page (web, see [`HostDirtyFn`]).
+     pub host_dirty: Option<HostDirtyFn>,
++    /// File names the embedding page gave the active document (web, see [`NameInbox`]).
++    pub host_names: NameInbox,
+     /// A pending "save changes?" question (closing a dirty tab or quitting).
+     pub close_request: Option<CloseRequest>,
+     /// The button of the "save changes?" question the keyboard has chosen; Save when it opens.

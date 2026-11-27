@@ -1,0 +1,254 @@
+diff --git a/apps/wordcraft-web/src/host.rs b/apps/wordcraft-web/src/host.rs
+index 5977fd8..ec6e1a9 100644
+--- a/apps/wordcraft-web/src/host.rs
++++ b/apps/wordcraft-web/src/host.rs
+@@ -23,6 +23,11 @@
+ //!     is now that file; the next Save sends its name with `false`.
+ //!   - Save As or Export to a format that doesn't (PDF, Markdown, plain text), Export as PDF and
+ //!     Export Page as PNG: `false`. They are copies; the document's file stays the same.
++//! - `wordcraft:name` (from the host, `?host=parent` only): `{ name }`, the file name the host
++//!   now keeps the active document under (renamed in its save dialog or its file store). The
++//!   document takes it as its file, without changing or reloading it ([`WordApp::take_host_name`]):
++//!   the title shows it and the next Save sends it with `saveAs: false`. A name with a path
++//!   separator or another extension is ignored. EASI's own message, outside `craft-web-host`.
+ //! - `wordcraft:dirty` whenever unsaved changes appear or go away, `wordcraft:failed` when the
+ //!   app couldn't start.
+ //!
+@@ -30,9 +35,12 @@
+ //! to the host rather than downloaded, the host guards leaving the page, and `?author=` names the
+ //! user for comments and tracked changes.
+ 
++use std::cell::RefCell;
+ use std::rc::Rc;
+ 
+ use craft_web_host::web::{FileData, Host, Message};
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen::closure::Closure;
+ use wordcraft_ui_egui::{Inbox, Services, WordApp};
+ 
+ /// The app id in the host messages (`wordcraft:ready`).
+@@ -47,6 +55,22 @@ const MAX_OPEN_BYTES: u64 = 512 << 20;
+ /// The longest user name taken from `?author=`.
+ const MAX_AUTHOR_CHARS: usize = 200;
+ 
++/// The longest file name taken from `wordcraft:name`.
++const MAX_NAME_CHARS: usize = 255;
++
++/// Names from `wordcraft:name`, waiting for the app's next frame.
++pub type HostNames = Rc<RefCell<Vec<String>>>;
++
++/// Give the active document the names the host sent, in order, after the frame's opens.
++pub fn apply_names(names: &HostNames, app: &mut WordApp) {
++    let names = std::mem::take(&mut *names.borrow_mut());
++    for name in names {
++        if !app.take_host_name(&name) {
++            log::warn!("host name {name:?} not taken: no document open, or not the document's file type");
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub struct Bridge {
+     host: Rc<Host>,
+@@ -98,6 +122,39 @@ impl Bridge {
+         self.host.post_save(&name, bytes, None, save_as)
+     }
+ 
++    /// Hear `wordcraft:name` from the same-origin parent and queue the names for the app's next
++    /// frame ([`apply_names`]). `None` in page mode (`data-host="page"`), which has no such message.
++    pub fn listen_for_names(&self, ctx: egui::Context) -> Option<HostNames> {
++        if !matches!(self.host.mode(), craft_web_host::Mode::Parent) {
++            return None;
++        }
++        let window = web_sys::window()?;
++        let parent = window.parent().ok().flatten()?;
++        let origin = window.location().origin().ok()?;
++        let names = HostNames::default();
++        let queue = names.clone();
++        let kind = format!("{APP}:name");
++        let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
++            if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
++                return;
++            }
++            let data = event.data();
++            let field = |key: &str| js_sys::Reflect::get(&data, &key.into()).ok().and_then(|v| v.as_string());
++            if field("type").as_deref() != Some(kind.as_str()) {
++                return;
++            }
++            let Some(name) = field("name") else { return };
++            if name.chars().count() > MAX_NAME_CHARS {
++                return;
++            }
++            queue.borrow_mut().push(name);
++            ctx.request_repaint();
++        });
++        window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).ok()?;
++        on_message.forget();
++        Some(names)
++    }
++
+     /// Hear `wordcraft:open` and queue the file like a dropped one.
+     fn listen(&self, inbox: Inbox, ctx: egui::Context) {
+         self.host.listen(move |message| {
+diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
+index fb808de..5e5131c 100644
+--- a/apps/wordcraft-web/src/web.rs
++++ b/apps/wordcraft-web/src/web.rs
+@@ -73,8 +73,10 @@ pub fn start() {
+                     session.system_region = region;
+                     let messages = Rc::new(RefCell::new(Vec::new()));
+                     let mut services = services(inbox.clone(), cc.egui_ctx.clone(), dirty, saves.clone(), messages.clone());
++                    let mut names = None;
+                     if let Some(bridge) = &app_bridge {
+                         bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
++                        names = bridge.listen_for_names(cc.egui_ctx.clone());
+                     }
+                     let control = crate::api::install(cc.egui_ctx.clone());
+                     let mut app = WordApp::new(session, services).with_control(control);
+@@ -104,7 +106,7 @@ pub fn start() {
+                         crate::host::Bridge::set_author(&mut app, &author);
+                         prefs.keep_own_author(&app.session.author, &own);
+                     }
+-                    Ok(Box::new(WebShell { app, inbox, messages, prefs }))
++                    Ok(Box::new(WebShell { app, inbox, messages, prefs, names }))
+                 }),
+             )
+             .await;
+@@ -139,6 +141,8 @@ struct WebShell {
+     inbox: Inbox,
+     messages: Rc<RefCell<Vec<String>>>,
+     prefs: crate::prefs::PrefsSync,
++    /// Host mode: file names the host sent (`wordcraft:name`).
++    names: Option<crate::host::HostNames>,
+ }
+ 
+ fn local_storage() -> Option<web_sys::Storage> {
+@@ -160,6 +164,10 @@ impl eframe::App for WebShell {
+             self.app.status(msg);
+         }
+         self.app.logic(ctx);
++        // After the pass that opened the host's files, so a name follows its document.
++        if let Some(names) = &self.names {
++            crate::host::apply_names(names, &mut self.app);
++        }
+         // Store changed preferences straight away: a reload or closed tab runs no exit code (#2132).
+         if let Some(json) = self.prefs.changed(&self.app) {
+             match local_storage() {
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index b2533e5..30e02aa 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -17,6 +17,7 @@ mod files;
+ pub(crate) use files::suggested_stem;
+ mod fonts;
+ mod frame;
++mod host_name;
+ mod input;
+ mod pictures;
+ mod prefs;
+diff --git a/crates/ui-egui/src/app/host_name.rs b/crates/ui-egui/src/app/host_name.rs
+new file mode 100644
+index 0000000..469cf9a
+--- /dev/null
++++ b/crates/ui-egui/src/app/host_name.rs
+@@ -0,0 +1,100 @@
++//! A host page that keeps the files (`Services::host_save`) can rename the file it stores
++//! (`wordcraft:name`, see the web app's `host` module): the active document takes that name as
++//! its file, as a host save under it would, without touching its contents, undo or view.
++
++use super::WordApp;
++
++impl WordApp {
++    /// Make `name` the active document's file name, as if the host page had saved it under that
++    /// name: the title shows it and the next Save sends it, not as Save As. Ignored (`false`)
++    /// with no document open, or for an empty name, one with a path separator, or one whose
++    /// extension differs from the document's file (or, never saved, the one Save would write).
++    pub fn take_host_name(&mut self, name: &str) -> bool {
++        if !self.has_document() || name.trim().is_empty() || name.contains(['/', '\\']) {
++            return false;
++        }
++        let ext_of = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
++        let current = match &self.session.path {
++            Some(path) => path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()),
++            None => ext_of(&self.default_save_name()),
++        };
++        if current.is_none() || ext_of(name) != current {
++            return false;
++        }
++        let path = std::path::PathBuf::from(name);
++        if self.session.path.as_ref() != Some(&path) {
++            if self.autosave_path.is_some() && self.autosave_path == self.session.path {
++                self.autosave_path = Some(path.clone());
++            }
++            self.session.path = Some(path);
++            // Fields showing the file name (FILENAME) follow, as after File › Info › Rename.
++            self.session.relayout();
++        }
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::cell::RefCell;
++    use std::rc::Rc;
++
++    use serde_json::json;
++    use wordcraft_engine::Session;
++
++    use crate::{Services, WordApp};
++
++    type Saves = Rc<RefCell<Vec<(String, bool)>>>;
++
++    /// A new document in a host page that keeps the files, recording each save (name, Save As).
++    fn hosted() -> (WordApp, Saves) {
++        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
++        let saves: Saves = Rc::default();
++        let seen = saves.clone();
++        a.services.download = Some(Box::new(|_, _| Err("downloads go to the host page".into())));
++        a.services.host_save = Some(Box::new(move |name: &str, _: &[u8], save_as: bool| {
++            seen.borrow_mut().push((name.to_string(), save_as));
++            Ok(())
++        }));
++        a.run("text.insert", json!({"text": "Hello "})).unwrap();
++        (a, saves)
++    }
++
++    #[test]
++    fn a_host_name_becomes_the_saved_documents_file() {
++        let (mut a, saves) = hosted();
++        a.execute("file.save", json!({})).unwrap();
++        let first = saves.borrow()[0].clone();
++        assert!(first.1, "an untitled document's first save is Save As");
++        let undo_depth = a.session.undo_depth();
++        assert!(a.take_host_name("Scope of work.docx"));
++        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("Scope of work.docx")));
++        assert_eq!(a.title_stem(), "Scope of work");
++        assert!(!a.session.dirty, "a rename isn't a change");
++        assert_eq!(a.session.undo_depth(), undo_depth, "undo history stays");
++        a.run("text.insert", json!({"text": "more "})).unwrap();
++        a.execute("file.save", json!({})).unwrap();
++        assert_eq!(saves.borrow().last().cloned(), Some(("Scope of work.docx".to_string(), false)));
++    }
++
++    #[test]
++    fn a_host_name_needs_the_documents_extension_and_no_path() {
++        let (mut a, _) = hosted();
++        a.execute("file.save", json!({})).unwrap();
++        let before = a.session.path.clone();
++        for name in ["Scope of work.odt", "Scope of work", "", "  ", "a/b.docx", "a\\b.docx"] {
++            assert!(!a.take_host_name(name), "{name:?}");
++            assert_eq!(a.session.path, before, "{name:?}");
++        }
++        assert!(a.take_host_name("Scope of work.DOCX"), "the extension's case doesn't matter");
++    }
++
++    #[test]
++    fn a_host_name_waits_for_an_open_document() {
++        let (mut a, _) = hosted();
++        a.start_screen();
++        assert!(!a.has_document());
++        assert!(!a.take_host_name("Scope of work.docx"));
++        assert_eq!(a.session.path, None);
++    }
++}

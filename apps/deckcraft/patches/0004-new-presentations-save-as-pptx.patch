@@ -1,0 +1,88 @@
+diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
+index d264b13..f5dd470 100644
+--- a/apps/deckcraft-web/src/host.rs
++++ b/apps/deckcraft-web/src/host.rs
+@@ -20,8 +20,8 @@
+ //!   - Save: `false`. It writes the opened file under its own name and format (a .pptx stays a
+ //!     .pptx), as the desktop app does. A name the parent never sent (an untitled presentation, an
+ //!     outline, a file sent without a name, a repaired copy of a damaged file, a file the user
+-//!     picked or dropped) is a new file: `true`, as for Save As, named `<title>.deckcraft` as
+-//!     Save suggests on the desktop.
++//!     picked or dropped) is a new file: `true`, as for Save As, named `<title>.pptx`, which
++//!     the page can open again.
+ //!   - Save As (File › Save As as .pptx or .deckcraft, Ctrl+Shift+S): `true`. The presentation is
+ //!     now that file; the next Save sends its name with `false`.
+ //!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 3ec5920..b4a5461 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -506,7 +506,7 @@ impl SlideApp {
+     /// Saves to the page that keeps the files ([`Services::host_save`](crate::Services::host_save)).
+     /// Save (`ext` `None`) writes the presentation's own file (the one the page sent, or the
+     /// last one saved there) in that file's format, as the desktop app does; a presentation with
+-    /// no file of its own is a new `.deckcraft` file, the name Save suggests on the desktop. Save
++    /// no file of its own is a new `.pptx` file, which the page can open again. Save
+     /// As (`pptx`, `deckcraft`) is a new file named after the presentation. Once the page has the
+     /// bytes, the presentation is saved and that name is its file. Returns the name, or why it
+     /// wasn't saved (also shown in the status bar).
+@@ -516,7 +516,7 @@ impl SlideApp {
+         let own = d.path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string());
+         let (name, save_as) = match (ext, own) {
+             (None, Some(own)) => (own, false),
+-            (ext, _) => (format!("{}.{}", d.title(), ext.unwrap_or("deckcraft")), true),
++            (ext, _) => (format!("{}.{}", d.title(), ext.unwrap_or("pptx")), true),
+         };
+         let saved = save_bytes(&d.doc, format_for_path(&name)).map_err(|e| e.to_string()).and_then(|bytes| {
+             let host = self.services.host_save.as_mut().ok_or("no page to save to")?;
+diff --git a/crates/ui-egui/src/host_save_tests.rs b/crates/ui-egui/src/host_save_tests.rs
+index 78fad53..c12fe16 100644
+--- a/crates/ui-egui/src/host_save_tests.rs
++++ b/crates/ui-egui/src/host_save_tests.rs
+@@ -87,7 +87,7 @@ fn host_saves_go_back_to_the_opened_file() {
+ #[test]
+ fn host_save_of_an_untitled_presentation_is_save_as() {
+     let (mut app, got) = host_app(false);
+-    let name = format!("{}.deckcraft", app.session.active().unwrap().title());
++    let name = format!("{}.pptx", app.session.active().unwrap().title());
+     edit(&mut app);
+     app.save();
+     edit(&mut app);
+@@ -102,7 +102,7 @@ fn a_file_the_page_never_sent_saves_as_a_new_file() {
+     let (mut app, got) = host_app(false);
+     app.open_or_insert_bytes("dropped.pptx", &pptx(1));
+     app.save();
+-    assert_eq!(calls(&got), [("dropped.deckcraft".to_string(), true)]);
++    assert_eq!(calls(&got), [("dropped.pptx".to_string(), true)]);
+ }
+ 
+ /// Exports and Print are copies: named after the presentation, not a new file, and the
+@@ -167,10 +167,10 @@ fn palette_save_goes_to_the_page() {
+ }
+ 
+ /// A file the page sent without a name, or with a name that isn't a presentation's, has no file
+-/// of its own: Save is a new `.deckcraft`, never an overwrite of an invented `Presentation.pptx`.
++/// of its own: Save is a new file (`.pptx`, a new file all the same), never an overwrite.
+ #[test]
+ fn a_file_sent_without_a_presentation_name_saves_as_a_new_file() {
+-    for (name, saved) in [(None, "Presentation.deckcraft"), (Some("Talk"), "Talk.deckcraft")] {
++    for (name, saved) in [(None, "Presentation.pptx"), (Some("Talk"), "Talk.pptx")] {
+         let (mut app, got) = host_app(false);
+         app.open_from_host(name, &pptx(2));
+         assert_eq!(app.session.documents().len(), 1, "{name:?}");
+@@ -191,7 +191,7 @@ fn an_outline_from_the_page_opens_as_a_new_presentation() {
+     assert_eq!(app.session.active().unwrap().doc.slides.len(), 3);
+     assert_eq!(path(&app), None);
+     app.save();
+-    assert_eq!(calls(&got), [("notes.deckcraft".to_string(), true)]);
++    assert_eq!(calls(&got), [("notes.pptx".to_string(), true)]);
+ }
+ 
+ /// A damaged file from the page opens as an untitled "(Repaired)" copy, so Save is a new file
+@@ -209,5 +209,5 @@ fn a_damaged_file_from_the_page_saves_as_a_new_repaired_file() {
+     assert_eq!(path(&app), None);
+     assert!(app.session.active().unwrap().title().ends_with("(Repaired)"));
+     app.save();
+-    assert_eq!(calls(&got), [("talk (Repaired).deckcraft".to_string(), true)]);
++    assert_eq!(calls(&got), [("talk (Repaired).pptx".to_string(), true)]);
+ }

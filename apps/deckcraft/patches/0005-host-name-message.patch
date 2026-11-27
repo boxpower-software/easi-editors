@@ -1,0 +1,186 @@
+diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
+index f5dd470..b67bf38 100644
+--- a/apps/deckcraft-web/src/host.rs
++++ b/apps/deckcraft-web/src/host.rs
+@@ -26,6 +26,12 @@
+ //!     now that file; the next Save sends its name with `false`.
+ //!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
+ //!     and Print: `false`. They are copies; the presentation's file stays the same.
++//! - `deckcraft:name` (from the parent, EASI's own message, not `craft-web-host`'s): `{ name }`, the
++//!   presentation's file's new name, once the page stored a new presentation under another name
++//!   or the user renamed the file there. The active presentation takes it as its file, as if the
++//!   page had sent it under that name (the title follows, the next Save sends it with `saveAs:
++//!   false`); nothing is reloaded or marked changed. A name that is empty, a path, or of another
++//!   type than the presentation's file is ignored, as it is without a presentation that has a file.
+ //! - `deckcraft:dirty` whenever unsaved changes appear or go away, `deckcraft:failed` when the
+ //!   app couldn't start or refused a file of 2 GiB or larger.
+ //!
+@@ -59,6 +65,8 @@ pub struct Bridge {
+     host: Rc<Host>,
+     /// Files the host sent (the name, if it sent one), waiting for the next frame.
+     opened: Rc<RefCell<Vec<(Option<String>, Vec<u8>)>>>,
++    /// New names for the presentation's file (`deckcraft:name`), waiting for the next frame.
++    renamed: Rc<RefCell<Vec<String>>>,
+ }
+ 
+ impl Bridge {
+@@ -71,13 +79,16 @@ impl Bridge {
+         if host.mode() == craft_web_host::Mode::Parent && web_sys::window()?.location().origin().ok()? == "null" {
+             return None;
+         }
+-        Some(Self { host: Rc::new(host), opened: Rc::default() })
++        Some(Self { host: Rc::new(host), opened: Rc::default(), renamed: Rc::default() })
+     }
+ 
+     /// Hand saved and exported files to the host instead of downloading them, and hear the files
+     /// it sends.
+     pub fn connect(&self, services: &mut Services, ctx: egui::Context) {
+-        self.listen(ctx);
++        self.listen(ctx.clone());
++        if self.host.mode() == craft_web_host::Mode::Parent {
++            self.listen_for_names(ctx);
++        }
+         let bridge = self.clone();
+         services.host_save = Some(Box::new(move |name: &str, bytes: &[u8], save_as: bool| bridge.post_save(name, bytes, save_as)));
+         // Exports and Print are copies.
+@@ -106,12 +117,18 @@ impl Bridge {
+         let _ = self.host.post_failed(error, None);
+     }
+ 
+-    /// Before each frame: open the files the host sent.
++    /// Before each frame: open the files the host sent, then take the names it gave them.
+     pub fn open_files(&self, app: &mut SlideApp) {
+         let opened = std::mem::take(&mut *self.opened.borrow_mut());
+         for (name, bytes) in opened {
+             app.open_from_host(name.as_deref(), &bytes);
+         }
++        let renamed = std::mem::take(&mut *self.renamed.borrow_mut());
++        for name in renamed {
++            if !app.rename_from_host(&name) {
++                log::warn!("host name {name:?} doesn't fit the open presentation; ignored");
++            }
++        }
+     }
+ 
+     /// After each frame: tell the host when unsaved changes appear or go away (the crate does not
+@@ -146,4 +163,31 @@ impl Bridge {
+             ctx.request_repaint();
+         });
+     }
++
++    /// Hear `deckcraft:name` from the same-origin parent and queue it for the next frame.
++    /// `craft-web-host` ignores message types it doesn't know, so EASI's own message gets its own
++    /// listener, with the same checks the crate makes (this origin, the parent window).
++    fn listen_for_names(&self, ctx: egui::Context) {
++        use wasm_bindgen::JsCast;
++        use wasm_bindgen::closure::Closure;
++        let Some(window) = web_sys::window() else { return };
++        let (Ok(Some(parent)), Ok(origin)) = (window.parent(), window.location().origin()) else { return };
++        let (renamed, kind) = (self.renamed.clone(), format!("{APP}:name"));
++        let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
++            if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
++                return;
++            }
++            let data = event.data();
++            let field = |key: &str| js_sys::Reflect::get(&data, &key.into()).ok().and_then(|v| v.as_string());
++            if field("type").as_deref() != Some(kind.as_str()) {
++                return;
++            }
++            let Some(name) = field("name") else { return };
++            renamed.borrow_mut().push(name);
++            ctx.request_repaint();
++        });
++        if window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
++            on_message.forget();
++        }
++    }
+ }
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index b4a5461..67d8fa3 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -535,6 +535,26 @@ impl SlideApp {
+         }
+     }
+ 
++    /// The page that keeps the files renamed the active presentation's file (`deckcraft:name`):
++    /// it stored a new presentation under another name, or the user renamed the file there.
++    /// `name` becomes the presentation's file, as if the page had sent it under that name: the
++    /// title follows and the next Save goes back to it. Nothing else changes (no reload; unsaved
++    /// changes, undo and selection stay). Ignored without an open presentation that has a file,
++    /// and for a name that is empty, a path, or of another type than that file. Returns whether
++    /// it was taken.
++    pub fn rename_from_host(&mut self, name: &str) -> bool {
++        fn ext(n: &str) -> Option<String> {
++            std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
++        }
++        let Some(d) = self.session.active_mut() else { return false };
++        let Some(own) = d.path.as_deref() else { return false };
++        if name.is_empty() || name.contains(['/', '\\']) || ext(name).is_none() || ext(name) != ext(own) {
++            return false;
++        }
++        d.path = Some(name.to_string());
++        true
++    }
++
+     /// A file the page that keeps the files sent (`?host=parent`), with the name it sent, if any.
+     /// It opens as File › Open opens it on the desktop: a presentation as itself, an outline
+     /// (.txt, .md, .rtf) as a new untitled presentation. The name is the presentation's file only
+diff --git a/crates/ui-egui/src/host_save_tests.rs b/crates/ui-egui/src/host_save_tests.rs
+index c12fe16..921344c 100644
+--- a/crates/ui-egui/src/host_save_tests.rs
++++ b/crates/ui-egui/src/host_save_tests.rs
+@@ -211,3 +211,53 @@ fn a_damaged_file_from_the_page_saves_as_a_new_repaired_file() {
+     app.save();
+     assert_eq!(calls(&got), [("talk (Repaired).pptx".to_string(), true)]);
+ }
++
++/// The page stored a new presentation under another name (`deckcraft:name`): that name is the
++/// presentation's file from then on. The bug this prevents: the title bar kept "Presentation1"
++/// and the next Save went back under the old name.
++#[test]
++fn a_name_from_the_page_becomes_the_file() {
++    let (mut app, got) = host_app(false);
++    let first = format!("{}.pptx", app.session.active().unwrap().title());
++    edit(&mut app);
++    app.save();
++    edit(&mut app);
++    let (slides, undo) = (app.session.active().unwrap().doc.slides.len(), app.session.active().unwrap().history.undo.len());
++    assert!(app.rename_from_host("Client deck.pptx"));
++    let d = app.session.active().unwrap();
++    assert_eq!(d.title(), "Client deck");
++    assert_eq!(path(&app).as_deref(), Some("Client deck.pptx"));
++    assert!(d.is_dirty(), "the edit since the save is still unsaved");
++    assert_eq!((d.doc.slides.len(), d.history.undo.len()), (slides, undo), "no reload, undo kept");
++    app.save();
++    assert!(!app.session.active().unwrap().is_dirty());
++    assert_eq!(calls(&got), [(first, true), ("Client deck.pptx".to_string(), false)]);
++}
++
++/// A rename of a saved presentation leaves it saved, and the extension may differ in case only.
++#[test]
++fn a_name_from_the_page_does_not_mark_the_presentation_changed() {
++    let (mut app, _) = host_app(false);
++    app.open_from_host(Some("deck.pptx"), &pptx(1));
++    assert!(app.rename_from_host("Q3 review.PPTX"));
++    assert!(!app.session.active().unwrap().is_dirty());
++    assert_eq!(app.session.active().unwrap().title(), "Q3 review");
++}
++
++/// A name of another type, a path, an empty name, or a presentation without a file: ignored.
++#[test]
++fn a_name_from_the_page_that_does_not_fit_is_ignored() {
++    let (mut app, got) = host_app(false);
++    assert!(!app.rename_from_host("deck.pptx"), "the start presentation has no file");
++    assert_eq!(path(&app), None);
++    app.open_from_host(Some("deck.pptx"), &pptx(1));
++    for name in ["deck.deckcraft", "deck.pdf", "deck", "", "a/b.pptx", "a\\b.pptx"] {
++        assert!(!app.rename_from_host(name), "{name:?}");
++    }
++    assert_eq!(path(&app).as_deref(), Some("deck.pptx"));
++    edit(&mut app);
++    app.save();
++    assert_eq!(calls(&got), [("deck.pptx".to_string(), false)]);
++    let mut empty = SlideApp::new(Session::new(), Services::default());
++    assert!(!empty.rename_from_host("deck.pptx"), "no presentation open");
++}
