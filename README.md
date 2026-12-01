@@ -82,14 +82,42 @@ Add the patch's line to `apps/<app>/PATCHES.md`, then open a PR. CI builds the a
 
 ## Update from upstream
 
-`sync.yml` checks for newer upstream releases on the 1st of each month, and whenever you run it from the Actions tab (**sync** › **Run workflow**, optionally for one app). It never merges or releases anything itself. For each app it finds one for, it opens a PR that bumps `app.toml`'s `tag` and resets `build` to 1. For that PR:
+An update is tried on an EASI branch before it reaches the branches people use. Upstream releases often (nightlies, and a stable `vX.Y.Z` every week or two); we pin stable tags only.
 
-- **CI is green:** merge it, then tag the release (below).
-- **A patch no longer applies:** check out the PR branch, run `checkout`, redo the change, save it with `new-patch`, and push.
-- **The brand gate lists a new upstream string:** usually it's data, so add it to `keep` with a comment. Otherwise it's a message the rule couldn't reach, so add a `replace` entry.
-- **Upstream merged one of our fixes:** delete our patch and its `PATCHES.md` line.
+```bash
+python3 tools/editors.py status                # every app: pinned tag, newest stable tag, which patches apply there
+python3 tools/editors.py bump gridcraft        # pin the newest stable tag as build 0, then rebase the patches
+#   ...it stops at a conflict: fix the files it names in work/gridcraft/rebase, then
+python3 tools/editors.py rebase gridcraft --continue   # repeat until every patch is in
+python3 tools/editors.py build gridcraft       # tests, trunk build, brand gate, zip in out/
+```
 
-You can also run the sync by hand from the Actions tab.
+1. **Status.** `status` changes nothing, except a throwaway clone in `work/<app>/status`. A patch marked `FAILS` can also be the knock-on of an earlier failing patch in the same app.
+2. **Bump.**
+   - `bump <app>` pins the newest stable tag (or `--to <tag>`) with `build = 0`, then runs `rebase`.
+   - `rebase` merges each patch onto the new tag three ways, as `git cherry-pick` does, and stops at a conflict.
+   - When every patch is in, it rewrites them in `apps/<app>/patches/`, keeping their names.
+   - The `.claude/skills/upstream-update` skill has the rules for resolving conflicts.
+3. **Build.**
+   - `build <app>` runs the tests and the brand gate.
+   - **craft-libs:** upstream keeps moving shared code (file formats, DWG, themes) into `storytold/craft-libs`, which the app pins by rev. `prepare` checks it out at that rev and applies `apps/<app>/craft-libs-patches/`. It rebrands the packages the app uses, and points cargo at that copy, so its strings follow the same rules as the app's.
+   - If the gate lists a new upstream string:
+   - if it's data, add it to `keep` with a comment;
+   - if it's a message the rule couldn't reach, add a `replace` entry.
+4. **Trial.**
+   - Commit, push the branch, then tag `<app>-v<version>-easi.0` (a pre-release; see Release).
+   - Pin it in a test branch of EASI's `scripts/fetch-editors.mjs`, then try the editor in EASI.
+5. **Release.**
+   - Once the trial is right, `release <app>` sets `build = 1` and prints the tag to push.
+   - Merge to `main`, then push that tag.
+   - Run `release <app>` again once the release is published: it prints the full pin for `fetch-editors.mjs`, with its `sha256`.
+
+**If upstream merged one of our fixes:** delete our patch and its `PATCHES.md` line.
+
+`sync.yml` also checks on the 1st of each month, and whenever you run it from the Actions tab (**sync** › **Run workflow**, optionally for one app). It never merges or releases anything itself. For each app with a newer release, it opens a PR that bumps `tag` and resets `build` to 1.
+
+- **If that PR's CI is green:** merge it, then tag the release.
+- **If a patch fails:** check out the PR branch and run `rebase <app>`, which reads the old tag from `main`.
 
 ## Release
 

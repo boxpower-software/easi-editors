@@ -2,6 +2,10 @@
 """Builds EASI's editors from ArtCraft's open-source apps at pinned upstream tags.
 
     tools/editors.py checkout <app>   upstream tag + our patches, for writing a new patch
+    tools/editors.py status [<app>]   pinned tag, newest stable upstream tag, whether each patch applies
+    tools/editors.py bump <app> [--to <tag>]   pins a newer upstream tag (build 0), then rebase
+    tools/editors.py rebase <app> [--from <tag>] [--continue]   moves the patches onto app.toml's tag
+    tools/editors.py release <app>    build 1; prints the tag to push and EASI's fetch-editors pin
     tools/editors.py new-patch <app> <name>   saves the checkout's changes as the next patch
     tools/editors.py prepare <app>    checkout + rebrand + build settings (work/<app>/src)
     tools/editors.py scan <app>       brand check of a prepared tree's source, before building
@@ -59,6 +63,9 @@ BANNED = re.compile(
 # Allowed everywhere: names of things, not of the brand.
 GLOBAL_ALLOW = [
     r"(?<![./])\b(?:ui\.|help\.)?discord\b(?!\.gg)",  # lowercase ids of removed items, never shown
+    # craft-theme's bundled theme names (craft-libs): compiled in, but the apps use only its
+    # light/dark Mode and never list the themes. Not app names, so the name rule keeps them.
+    r'"name": "(?:ArtCraft|VectorCraft Modern(?: Medium)?)"',
 ]
 
 
@@ -160,6 +167,164 @@ def checkout(app: App, dest: Path) -> Path:
     return dest
 
 
+def rebase(app: App, old_tag: str | None, resume: bool) -> None:
+    """Moves our patches from the tag they were written on (`--from`, else the tag in the last
+    commit's app.toml, else in main's) onto app.toml's tag: each in order, merged three ways,
+    one commit each. It stops at a conflict: fix the files in work/<app>/rebase, then run
+    `rebase <app> --continue`. When every patch is in, each is rewritten from its commit,
+    keeping its name."""
+    tree = WORK / app.key / "rebase"
+    folder = ROOT / "apps" / app.key / "patches"
+    patches = sorted(folder.glob("*.patch"))
+    if not resume:
+        # On a sync PR's branch the bump is already committed, so main's pin is the old one.
+        for ref in [] if old_tag else ["HEAD", "origin/main"]:
+            pinned = git(ROOT, "show", f"{ref}:apps/{app.key}/app.toml", capture=True).stdout
+            old_tag = tomllib.loads(pinned)["upstream"]["tag"]
+            if old_tag != app.tag:
+                break
+        if old_tag == app.tag:
+            sys.exit(f"error: the patches were written on {old_tag} already; pass --from <tag>")
+        if tree.exists():
+            shutil.rmtree(tree)
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        # The old tag's blobs are what a three-way merge reads; fetched only as needed.
+        run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", f"https://github.com/{app.repo}.git", str(tree)])
+        git(tree, "fetch", "-q", "origin", f"refs/tags/{old_tag}:refs/tags/{old_tag}", f"refs/tags/{app.tag}:refs/tags/{app.tag}")
+        # Each patch is committed where it was written (easi-old), then cherry-picked onto the new
+        # tag, so git merges it three ways (and fetches the blobs that takes).
+        git(tree, "checkout", "-q", "-b", "easi-old", old_tag)
+        for patch in patches:
+            git(tree, "apply", "--whitespace=nowarn", str(patch))
+            git(tree, "add", "-A")
+            git(tree, "commit", "-q", "--allow-empty", "-m", patch.name)
+        git(tree, "checkout", "-q", "-b", "easi-rebase", app.tag)
+        print(f"[{app.key}] moving {len(patches)} patches from {old_tag} to {app.tag}")
+    else:
+        # The patch the last run stopped at, fixed by hand.
+        git(tree, "add", "-A")
+        # A commit, not `cherry-pick --continue`, so a patch the fix emptied (upstream did it, or
+        # it moved to craft-libs-patches) still takes its place; it's deleted when rewritten.
+        if (tree / ".git" / "CHERRY_PICK_HEAD").exists():
+            git(tree, "commit", "-q", "--allow-empty", "--no-edit", "-C", "CHERRY_PICK_HEAD")
+        if git(tree, "status", "--porcelain", capture=True).stdout.strip():
+            sys.exit(f"[{app.key}] {tree} still has uncommitted changes")
+    picks = git(tree, "rev-list", "--reverse", f"{app.tag}..easi-old", capture=True).stdout.split()
+    done = int(git(tree, "rev-list", "--count", f"{app.tag}..HEAD", capture=True).stdout)
+    for patch, pick in zip(patches[done:], picks[done:]):
+        picked = run(["git", "-c", "user.name=easi-editors", "-c", "user.email=easi-editors@localhost",
+                      "cherry-pick", "--allow-empty", pick], cwd=tree, check=False)
+        if picked.returncode != 0:
+            sys.exit(
+                f"[{app.key}] {patch.name} needs a hand: fix the conflicts in {tree} "
+                f"(git status lists them), then `tools/editors.py rebase {app.key} --continue`"
+            )
+        print(f"[{app.key}] {patch.name}: applied")
+    commits = git(tree, "rev-list", "--reverse", f"{app.tag}..HEAD", capture=True).stdout.split()
+    for patch, commit in zip(patches, commits):
+        diff = git(tree, "diff", f"{commit}~1", commit, capture=True).stdout
+        if diff.strip():
+            patch.write_text(diff)
+        else:
+            patch.unlink()
+            print(f"[{app.key}] {patch.name} is now empty: deleted (take its line out of PATCHES.md)")
+    print(f"[{app.key}] every patch now applies to {app.tag}; rewritten in {folder.relative_to(ROOT)}")
+
+
+STABLE_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+
+
+def latest_stable(app: App) -> str:
+    """The newest upstream release tag, `vX.Y.Z` only: nightlies and other pre-releases
+    (`v0.21.0-nightly.…`) are never pinned."""
+    refs = run(["git", "ls-remote", "--tags", "--refs", f"https://github.com/{app.repo}.git"], capture=True).stdout
+    tags = [line.rsplit("refs/tags/", 1)[-1] for line in refs.splitlines()]
+    stable = [t for t in tags if STABLE_TAG.fullmatch(t)]
+    if not stable:
+        sys.exit(f"error: {app.repo} has no vX.Y.Z tags")
+    return max(stable, key=lambda t: tuple(map(int, STABLE_TAG.fullmatch(t).groups())))
+
+
+def set_pin(app: App, tag: str | None = None, build: int | None = None) -> App:
+    """Rewrites app.toml's `[upstream] tag` and `[easi] build` in place, keeping its comments."""
+    path = ROOT / "apps" / app.key / "app.toml"
+    text = path.read_text()
+    if tag is not None:
+        text, n = re.subn(r'^(tag\s*=\s*)"[^"]*"', rf'\g<1>"{tag}"', text, count=1, flags=re.M)
+        assert n == 1, f"no tag line in {path}"
+    if build is not None:
+        text, n = re.subn(r"^(build\s*=\s*)\d+", rf"\g<1>{build}", text, count=1, flags=re.M)
+        assert n == 1, f"no build line in {path}"
+    path.write_text(text)
+    return load(app.key)
+
+
+def status(app: App) -> int:
+    """Read-only: the pinned tag, upstream's newest stable tag, and whether each of our patches
+    applies there, in order, on a clean clone in work/<app>/status. A patch that fails is left
+    out and the rest still tried, so a failure can also be the knock-on of an earlier one.
+    Returns how many fail."""
+    latest = latest_stable(app)
+    print(f"[{app.key}] pinned {app.tag} (build {app.build}), upstream {latest}"
+          + ("" if latest != app.tag else ": up to date"))
+    tree = WORK / app.key / "status"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://github.com/{app.repo}.git"
+    for _ in range(4):  # GitHub drops long clones now and then
+        if run(["git", "-c", "advice.detachedHead=false", "clone", "-q", "--depth", "1", "--branch", latest, url, str(tree)], check=False).returncode == 0:
+            break
+        shutil.rmtree(tree, ignore_errors=True)
+    else:
+        sys.exit(f"error: could not clone {url} at {latest}")
+    failed = 0
+    for patch in sorted((ROOT / "apps" / app.key / "patches").glob("*.patch")):
+        ok = run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=tree, check=False, capture=True)
+        failed += ok.returncode != 0
+        print(f"  {'applies' if ok.returncode == 0 else 'FAILS  '}  {patch.name}")
+    print(f"[{app.key}] {failed} patch(es) need rebase at {latest}" if failed else f"[{app.key}] every patch applies at {latest}")
+    return failed
+
+
+def bump(app: App, to: str | None) -> None:
+    """Pins a newer upstream tag (`--to`, else the newest stable one) as a trial, build 0, then
+    moves the patches onto it (`rebase`, which can stop at a conflict for `--continue`)."""
+    target = to or latest_stable(app)
+    if target == app.tag:
+        sys.exit(f"[{app.key}] already pinned at {target}")
+    old = app.tag
+    app = set_pin(app, tag=target, build=0)
+    print(f"[{app.key}] app.toml: tag {old} -> {target}, build 0")
+    rebase(app, old, resume=False)
+
+
+EDITORS_REPO = "boxpower-software/easi-editors"
+
+
+def release(app: App) -> None:
+    """Pins build 1, our first real release of this upstream version, and prints the tag to push
+    and the pin for EASI's scripts/fetch-editors.mjs. Its sha256 is the published release's own
+    (CI builds the zip); run this again once the release is up to get it."""
+    app = set_pin(app, build=1)
+    tag = f"{app.key}-v{app.release}"
+    zip_name = f"{app.slug}-web-{app.release}.zip"
+    print(f"[{app.key}] app.toml: build 1. Commit, push the branch, then push this tag on its own:")
+    print(f"    git tag {tag} && git push origin {tag}")
+    sums_url = f"https://github.com/{EDITORS_REPO}/releases/download/{tag}/SHA256SUMS.txt"
+    sums = run(["curl", "-fsSL", sums_url], check=False, capture=True)
+    digest = next((line.split()[0] for line in sums.stdout.splitlines() if line.endswith(zip_name)), None)
+    print("fetch-editors.mjs pin:")
+    print("  {")
+    print(f'    app: "{app.key}",')
+    print(f'    slug: "{app.slug}",')
+    print(f'    name: "{app.name}",')
+    print(f'    version: "{app.version}",')
+    print(f"    build: {app.build},")
+    print(f'    sha256: "{digest or "<not published yet: rerun release once " + tag + " is up>"}",')
+    print("  },")
+
+
 def new_patch(app: App, name: str) -> None:
     tree = WORK / app.key / "edit"
     diff = git(tree, "diff", "HEAD", capture=True).stdout
@@ -170,7 +335,8 @@ def new_patch(app: App, name: str) -> None:
     if not diff.strip():
         sys.exit("error: the checkout has no changes")
     folder = ROOT / "apps" / app.key / "patches"
-    number = len(list(folder.glob("*.patch"))) + 1
+    # After the highest number, not the count: a patch deleted on an update leaves a gap.
+    number = max((int(p.name[:4]) for p in folder.glob("[0-9][0-9][0-9][0-9]-*.patch")), default=0) + 1
     target = folder / f"{number:04d}-{name}.patch"
     target.write_text(diff)
     print(f"wrote {target.relative_to(ROOT)}")
@@ -245,6 +411,7 @@ def link_rules(app: App) -> list[tuple[re.Pattern, str]]:
         (r"One of the Crafting Apps by the ArtCraft team and community\.", "Part of EASI, by BoxPower."),
         (r"Part of the Crafting Apps from the ArtCraft team\.", "Part of EASI, by BoxPower."),
         (r"Part of ArtCraft\.", "Part of EASI, by BoxPower."),
+        (r"Часть ArtCraft\.", "Часть EASI от BoxPower."),
         (r"(?:MIT OR Apache-2\.0\s*[·.]\s*)?(?:Copyright \(c\)|©) \d{4} ArtCraft Team and the \w+ contributors\.?",
          "Open-source software."),
         (r"ArtCraft website", "EASI manual"),
@@ -319,7 +486,8 @@ def fix_catalog(path: Path, text: str) -> str:
         for line in text.split("\n"):
             cells = line.split("\t")
             if line.startswith("#"):
-                lines.append(line.replace("storytold/", ""))  # catalog comments are compiled in
+                # Catalog comments are compiled in: no upstream org or brand names in them.
+                lines.append(re.sub(r"ArtCraft\s*", "", line.replace("storytold/", "")))
                 continue
             if len(cells) >= 2 and STALE.search(cells[-1]) and not STALE.search(cells[-2]):
                 cells[-1] = cells[-2]
@@ -336,10 +504,10 @@ def fix_catalog(path: Path, text: str) -> str:
 DATA_SUFFIXES = {".tsv", ".ftl", ".txt", ".html", ".js", ".css", ".json", ".csv", ".md"}
 
 
-def rebrand_tree(app: App, tree: Path) -> int:
+def rebrand_tree(app: App, tree: Path, roots: list[Path] | None = None, label: str = "") -> int:
     r = Rebrander(app)
     changed = 0
-    roots = [tree / "crates", tree / "apps" / f"{app.key}-web"]
+    roots = roots or [tree / "crates", tree / "apps" / f"{app.key}-web"]
     for root in roots:
         for path in sorted(root.rglob("*")):
             if not path.is_file() or "target" in path.parts:
@@ -357,7 +525,7 @@ def rebrand_tree(app: App, tree: Path) -> int:
             if result != source:
                 path.write_text(result)
                 changed += 1
-    print(f"[{app.key}] rebranded {r.count} strings in {changed} files")
+    print(f"[{app.key}] {label + ': ' if label else ''}rebranded {r.count} strings in {changed} files")
     return changed
 
 
@@ -407,10 +575,70 @@ def remap_paths(tree: Path) -> None:
     config.write_text(text)
 
 
+CRAFT_LIBS = "https://github.com/storytold/craft-libs"
+
+
+def vendor_craft_libs(app: App, tree: Path) -> None:
+    """Upstream moves shared code (file formats, DWG, themes) into craft-libs, a git dependency
+    the app's own rebrand never reached. This checks it out at the rev the app's Cargo.lock
+    pins (work/<app>/craft-libs), applies apps/<app>/craft-libs-patches/*.patch, rebrands
+    the crates the app uses, and points cargo at them with a [patch] in the checkout's
+    .cargo/config.toml. An app with no craft-libs dependency is left as it is."""
+    lock = tomllib.loads((tree / "Cargo.lock").read_text())
+    prefix = f"git+{CRAFT_LIBS}?rev="
+    used = {p["name"]: p["source"].split("#", 1)[1] for p in lock.get("package", []) if p.get("source", "").startswith(prefix)}
+    if not used:
+        return
+    # One [patch] serves one rev: the one most packages use. A package at another rev (pdfcraft's
+    # desktop-only craft-nightly) keeps upstream's copy, and the brand gate still checks the build.
+    counts: dict[str, int] = {}
+    for r in used.values():
+        counts[r] = counts.get(r, 0) + 1
+    rev = max(counts, key=counts.get)
+    others = sorted(name for name, r in used.items() if r != rev)
+    if others:
+        print(f"[{app.key}] craft-libs: {', '.join(others)} pinned at another rev; left on upstream's copy")
+    used = {name: r for name, r in used.items() if r == rev}
+    libs = WORK / app.key / "craft-libs"
+    if libs.exists():
+        shutil.rmtree(libs)
+    libs.mkdir(parents=True)
+    git(libs, "init", "-q")
+    for _ in range(4):  # GitHub drops long fetches now and then
+        if run(["git", "fetch", "-q", "--depth", "1", CRAFT_LIBS, rev], cwd=libs, check=False).returncode == 0:
+            break
+    else:
+        sys.exit(f"error: could not fetch craft-libs at {rev}")
+    git(libs, "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD")
+    for patch in sorted((ROOT / "apps" / app.key / "craft-libs-patches").glob("*.patch")):
+        git(libs, "apply", "--whitespace=nowarn", str(patch))
+        print(f"[{app.key}] craft-libs: applied {patch.name}")
+    # Package name -> its folder, for the packages the app's lock file names.
+    folders: dict[str, Path] = {}
+    for manifest in libs.rglob("Cargo.toml"):
+        if "target" in manifest.parts:
+            continue
+        name = tomllib.loads(manifest.read_text()).get("package", {}).get("name")
+        if name in used:
+            folders[name] = manifest.parent
+    missing = sorted(set(used) - set(folders))
+    if missing:
+        sys.exit(f"error: craft-libs at {rev[:9]} has no package {', '.join(missing)}")
+    rebrand_tree(app, libs, roots=sorted(set(folders.values())), label="craft-libs")
+    entries = "\n".join(f"{name} = {{ path = {json.dumps(str(folders[name]))} }}" for name in sorted(folders))
+    config = tree / ".cargo" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    text = config.read_text() if config.exists() else ""
+    text += f'\n# easi-editors: craft-libs {rev[:9]}, rebranded\n[patch."{CRAFT_LIBS}"]\n{entries}\n'
+    config.write_text(text)
+    print(f"[{app.key}] craft-libs {rev[:9]}: {len(folders)} packages rebranded and patched in")
+
+
 def prepare(app: App) -> Path:
     tree = checkout(app, WORK / app.key / "src")
     brand_shell(app, tree)
     rebrand_tree(app, tree)
+    vendor_craft_libs(app, tree)
     remap_paths(tree)
     git(tree, "add", "-A")
     git(tree, "commit", "-q", "-m", "easi rebrand")
@@ -598,16 +826,32 @@ def install(app: App, easi: Path) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["checkout", "new-patch", "prepare", "scan", "build", "install"])
-    p.add_argument("app", choices=APPS + ["all"])
+    p.add_argument(
+        "command",
+        choices=["status", "bump", "checkout", "rebase", "release", "new-patch", "prepare", "scan", "build", "install"],
+    )
+    p.add_argument("app", nargs="?", default="all", choices=APPS + ["all"])
     p.add_argument("arg", nargs="?", help="patch name (new-patch) or EASI checkout (install)")
     p.add_argument("--skip-tests", action="store_true")
+    p.add_argument("--from", dest="old_tag", help="rebase: the tag the patches were written on")
+    p.add_argument("--continue", dest="resume", action="store_true", help="rebase: after fixing a conflict")
+    p.add_argument("--to", help="bump: the upstream tag to pin (default: the newest stable one)")
     a = p.parse_args()
+    if a.command in ("bump", "rebase", "release") and a.app == "all":
+        sys.exit(f"usage: {a.command} takes one app")
     failed = 0
     for key in APPS if a.app == "all" else [a.app]:
         app = load(key)
-        if a.command == "checkout":
+        if a.command == "status":
+            failed += status(app) > 0
+        elif a.command == "bump":
+            bump(app, a.to)
+        elif a.command == "release":
+            release(app)
+        elif a.command == "checkout":
             checkout(app, WORK / key / "edit")
+        elif a.command == "rebase":
+            rebase(app, a.old_tag, a.resume)
         elif a.command == "new-patch":
             new_patch(app, a.arg or sys.exit("usage: new-patch <app> <name>"))
         elif a.command == "prepare":
