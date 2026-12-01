@@ -1,12 +1,12 @@
 # EASI PDF, from ArtCraft's PdfCraft.
 [upstream]
 repo = "storytold/pdfcraft"
-tag = "v0.21.1"
+tag = "v0.23.0"
 
 [easi]
 name = "EASI PDF"
 slug = "easi-pdf"
-build = 1
+build = 0
 
 [brand]
 keep = [
@@ -14,8 +14,16 @@ keep = [
   '%PdfCraft',                    # content-stream markers it finds again in files it saved
   'Registry \(PdfCraft\)',        # the OCR text layer's CMap registry
   'PdfCraft\.(?:app|portable)\b', # desktop install paths (not in the web build)
+  # craft-cms's built-in colour profiles' `desc` names (craft-libs), written into the ICC profiles
+  # of saved PDFs and matched on read (Builtin::from_profile_name). PhotoCraft is another ArtCraft
+  # app, outside the rename list, so the rule never touches them.
+  'PhotoCraft',
 ]
-allow = []
+allow = [
+  # The desktop font folder (~/Library/Application Support/Craft Fonts) in craft-fonts' search
+  # list: a path, never shown, and never searched on the web.
+  'Craft Fonts',
+]
 replace = []
 
 [tests]

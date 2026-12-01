@@ -1,22 +1,22 @@
 diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
-index 55a5d84..97b2738 100644
+index d6e5e4ca2..d805ee051 100644
 --- a/crates/engine/src/commands.rs
 +++ b/crates/engine/src/commands.rs
-@@ -427,10 +427,10 @@ pub const COMMANDS: &[CommandSpec] = &[
+@@ -450,10 +450,10 @@ pub const COMMANDS: &[CommandSpec] = &[
      c("prepress.hairlines", "Fix hairlines…", None, None, Modification, "minus"),
      c("page.properties", "Page properties…", PAGES, None, Modification, "info"),
      c("help.shortcuts", "Keyboard shortcuts", HELP, None, Nothing, "circle-help"),
 -    c("help.discord", "Join the ArtCraft Discord", HELP, None, Nothing, "messages-square"),
      c("help.app_page", "PdfCraft web page", HELP, None, Nothing, "globe"),
      c("help.github", "PdfCraft on GitHub", HELP, None, Nothing, "code-xml"),
--    c("help.website", "ArtCraft website", HELP, None, Nothing, "external-link"),
+-    c("help.website", "ArtCraft website", HELP, None, Nothing, "open"),
 +    // EASI: the browser build has no updates to check for (it opened the releases page).
 +    #[cfg(not(target_arch = "wasm32"))]
      c("help.check_updates", "Check for updates…", HELP, None, Nothing, "cloud"),
      c("help.about", "About PdfCraft", HELP, None, Nothing, "info"),
  ];
 diff --git a/crates/engine/src/links.rs b/crates/engine/src/links.rs
-index da3f0fc..8e9d7bf 100644
+index d7af230bf..0aea3109c 100644
 --- a/crates/engine/src/links.rs
 +++ b/crates/engine/src/links.rs
 @@ -22,12 +22,11 @@ pub struct Link {
@@ -30,15 +30,44 @@ index da3f0fc..8e9d7bf 100644
 -    Link { command: "help.discord", label: "Join the ArtCraft Discord", url: DISCORD, icon: "messages-square" },
      Link { command: "help.app_page", label: "PdfCraft web page", url: APP_PAGE, icon: "globe" },
      Link { command: "help.github", label: "PdfCraft on GitHub", url: GITHUB, icon: "code-xml" },
--    Link { command: "help.website", label: "ArtCraft website", url: WEBSITE, icon: "external-link" },
+-    Link { command: "help.website", label: "ArtCraft website", url: WEBSITE, icon: "open" },
  ];
  
  pub fn for_command(id: &str) -> Option<&'static Link> {
+diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
+index f4f76bb4c..b3612808d 100644
+--- a/crates/ui-egui/src/dialogs/about.rs
++++ b/crates/ui-egui/src/dialogs/about.rs
+@@ -14,10 +14,7 @@ fn info() -> AboutInfo {
+     )
+     // EASI PDF: no ArtCraft mark or wordmark (Storyteller's brand); the framework draws only SVGs here.
+     .built_with("Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)");
+-    info.links(pdfcraft_engine::links::LINKS.iter().enumerate().map(|(i, l)| {
+-        let label = if i == 0 { tl!("Join our Discord") } else { tl!(l.label) };
+-        AboutLink::new(label.to_string(), l.url).icon(IconId::new(l.icon))
+-    }))
++    info.links(pdfcraft_engine::links::LINKS.iter().map(|l| AboutLink::new(tl!(l.label).to_string(), l.url).icon(IconId::new(l.icon))))
+ }
+ 
+ impl PdfCraftApp {
+diff --git a/crates/ui-egui/src/home.rs b/crates/ui-egui/src/home.rs
+index 7a97abd0c..61473467d 100644
+--- a/crates/ui-egui/src/home.rs
++++ b/crates/ui-egui/src/home.rs
+@@ -174,7 +174,7 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+                         let _ = Text::new(tl!("Get help, share feedback and follow development on Discord.").to_string()).show(ui);
+                         Row::new().wrap(true).show(ui, |ui, _| {
+                             for (i, link) in pdfcraft_engine::links::LINKS.iter().enumerate() {
+-                                let label = if i == 0 { tl!("Join our Discord") } else { tl!(link.label) };
++                                let label = tl!(link.label);
+                                 let variant = if i == 0 { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY };
+                                 if clicked(&Button::new(label.to_string()).variant(variant).icon(IconId::new(link.icon)).show(ui)) {
+                                     asked.borrow_mut().push(Asked::Link(link.command));
 diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
-index 94418de..569d99b 100644
+index 835bbc37a..7a357475a 100644
 --- a/crates/ui-egui/src/menus.rs
 +++ b/crates/ui-egui/src/menus.rs
-@@ -227,8 +227,19 @@ const SIGN: &[&str] = &[
+@@ -216,8 +216,19 @@ const SIGN: &[&str] = &[
      "sign.panel",
  ];
  const WINDOW: &[&str] = &["view.next_tab", "view.previous_tab"];
@@ -58,65 +87,47 @@ index 94418de..569d99b 100644
 +    "help.about",
 +];
  
- /// A registry shortcut as a craft-keymap chord: `command` is ⌘ (Ctrl elsewhere) and `mac_ctrl`
- /// the Control key on macOS. `None` for a key craft-keymap doesn't name.
-diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
-index cfa3c98..9fca606 100644
---- a/crates/ui-egui/src/widgets.rs
-+++ b/crates/ui-egui/src/widgets.rs
-@@ -668,11 +668,7 @@ pub fn community_links(ui: &mut egui::Ui) -> Option<&'static str> {
-     ui.horizontal_wrapped(|ui| {
-         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-         for (i, l) in pdfcraft_engine::links::LINKS.iter().enumerate() {
--            // EASI: every link leads to the EASI manual, so only the first is shown.
--            if i > 0 {
--                break;
--            }
--            let resp = icon_pill(ui, l.icon, tl!(l.label), true);
-+            let resp = icon_pill(ui, l.icon, tl!(l.label), i == 0);
-             if resp.on_hover_text(l.url).clicked() {
-                 clicked = Some(l.command);
-             }
+ /// Where the menu bar lists command `id`: the English titles of its menu and submenu, top menu first,
+ /// as [`MenuBar`] builds them. The shortcuts window groups its rows by them. `None` for a command
 diff --git a/crates/ui-egui/tests/it/links.rs b/crates/ui-egui/tests/it/links.rs
-index 340962a..636eae3 100644
+index c73db02d3..b9eb86eb3 100644
 --- a/crates/ui-egui/tests/it/links.rs
 +++ b/crates/ui-egui/tests/it/links.rs
-@@ -1,5 +1,5 @@
--//! Community links: Help menu, About dialog and home screen open them (EASI: one link, no Discord
--//! button in the title bar).
-+//! Community links: Help menu, About dialog and home screen open them (EASI: the app page and
-+//! GitHub only, which the build points at the EASI manual and licences; no Discord button).
+@@ -1,5 +1,6 @@
+ //! Community links: the About dialog shows the credits, and the home screen's community card
+-//! closes for the run.
++//! closes for the run. EASI: Help, the home card and About show the app page and GitHub only,
++//! which the build points at the EASI manual and the licences page; no Discord.
  
  use egui_kittest::Harness;
  use egui_kittest::kittest::Queryable;
-@@ -19,8 +19,7 @@ fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, P
- 
- #[test]
- fn home_screen_links() {
--    // EASI: one link on the home screen; the others lead to the same manual.
--    for (label, url) in [("Join the ArtCraft Discord", links::DISCORD)] {
-+    for (label, url) in [("PdfCraft web page", links::APP_PAGE), ("PdfCraft on GitHub", links::GITHUB)] {
-         let mut h = harness(|_| {});
-         h.get_by_label("Join the ArtCraft community");
-         h.get_by_label(label).click();
-@@ -37,7 +36,7 @@ fn home_community_card_closes_for_this_run() {
+@@ -27,7 +28,7 @@ fn home_community_card_closes_for_this_run() {
      h.run_steps(2);
      assert!(h.state().community_card_closed);
      assert!(h.query_by_label("Join the ArtCraft community").is_none());
--    assert!(h.query_by_label("Join the ArtCraft Discord").is_none());
+-    assert!(h.query_by_label("Join our Discord").is_none());
 +    assert!(h.query_by_label("PdfCraft web page").is_none());
      // Not remembered: a fresh app shows the card again.
-     assert!(!PdfCraftApp::new().community_card_closed);
+     assert!(!crate::control::new_app().community_card_closed);
  }
-@@ -52,9 +51,9 @@ fn about_dialog_shows_the_brand_and_links() {
-     });
-     // EASI: the BoxPower mark in place of ArtCraft's (patch 0001).
-     assert!(h.query_all_by_label("BoxPower").count() >= 1, "the mark (alt text)");
--    h.get_by_label("Join the ArtCraft Discord").click();
-+    h.get_by_label("PdfCraft on GitHub").click();
-     h.run_steps(2);
--    assert_eq!(h.state().last_opened_url.as_deref(), Some(links::DISCORD));
-+    assert_eq!(h.state().last_opened_url.as_deref(), Some(links::GITHUB));
+@@ -75,3 +76,20 @@ fn the_title_bar_has_no_discord_button() {
+     h.get_by_label("Keyboard shortcuts");
+     assert!(h.query_by_label("Discord").is_none());
  }
- 
- #[test]
++
++#[test]
++fn the_home_card_shows_the_app_page_and_github_only() {
++    use pdfcraft_engine::links;
++    for (label, url) in [("PdfCraft web page", links::APP_PAGE), ("PdfCraft on GitHub", links::GITHUB)] {
++        let mut h = harness(|_| {});
++        let card = h.get_by_role_and_label(egui::accesskit::Role::Group, "Join the ArtCraft community");
++        for gone in ["Join our Discord", "Join the ArtCraft Discord", "ArtCraft website"] {
++            assert!(card.query_by_label(gone).is_none(), "{gone}");
++        }
++        card.get_by_label(label).click();
++        assert_eq!(crate::support::step_collecting_urls(&mut h, 3), [url.to_string()], "{label}");
++    }
++    assert_eq!(links::LINKS.iter().map(|l| l.command).collect::<Vec<_>>(), ["help.app_page", "help.github"]);
++    assert!(pdfcraft_engine::commands::command("help.discord").is_none());
++    assert!(pdfcraft_engine::commands::command("help.website").is_none());
++}

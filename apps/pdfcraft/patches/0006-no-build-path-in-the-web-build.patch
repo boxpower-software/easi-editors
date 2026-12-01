@@ -1,5 +1,5 @@
 diff --git a/crates/ocr/src/ocrs.rs b/crates/ocr/src/ocrs.rs
-index 53070d9..8fdc793 100644
+index 03bbfef80..1ee55dd64 100644
 --- a/crates/ocr/src/ocrs.rs
 +++ b/crates/ocr/src/ocrs.rs
 @@ -82,6 +82,9 @@ impl Models {

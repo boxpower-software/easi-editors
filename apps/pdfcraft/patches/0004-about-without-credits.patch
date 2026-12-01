@@ -1,133 +1,129 @@
-diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
-index 8316b8b..f00e307 100644
---- a/crates/ui-egui/src/dialogs.rs
-+++ b/crates/ui-egui/src/dialogs.rs
-@@ -1,4 +1,4 @@
--//! Modal dialogs: Document Properties, Keyboard Shortcuts, About (with the Contributors and Models credits).
-+//! Modal dialogs: Document Properties, Keyboard Shortcuts, About.
+diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
+index b3612808d..41bdb0b37 100644
+--- a/crates/ui-egui/src/dialogs/about.rs
++++ b/crates/ui-egui/src/dialogs/about.rs
+@@ -1,31 +1,90 @@
+ //! Help ▸ About: the framework's hosted About dialog over the app's info and the baked credits.
++//! EASI PDF: a dialog of its own over the same info, because the framework's always has the Contributors
++//! and Models tabs; EASI's licences page and the shipped LICENSE, NOTICE and ATTRIBUTION files carry the
++//! credits.
  
- use egui::{Align, Layout};
+ use craft::behavior::IconId;
+-use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, AboutTab, HostedAbout};
++use craft::theme::variant::Variant;
++use craft::ui::buttons::Button;
++use craft::ui::contract::{Gap, Props as _, RowAlign, Show as _, ShowContainer as _, clicked};
++use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
++use craft::ui::display::{PictureSize, Shade, Text};
++use craft::ui::layout_components::{Row, Stack};
++use craft::ui::list::ThumbSize;
++use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, AboutTab};
++use craft::ui::sections::{DialogRole, FooterButton};
++use craft::ui::style::TypeRole;
  
-@@ -11,6 +11,7 @@ pub(super) mod appearance;
- pub mod bookmark_styles_ui;
- pub(super) mod comment_props;
- pub(super) mod convert_colours_ui;
-+#[allow(dead_code)] // EASI: About no longer shows the credits.
- pub(super) mod credits;
- pub(super) mod hairlines_ui;
- pub(super) mod marks_ui;
-@@ -158,7 +159,7 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
-             Dialog::Print => 820.0,
-             Dialog::FieldProps | Dialog::BulkFieldProps => 600.0,
-             Dialog::Preferences => 610.0,
--            Dialog::About => 820.0,
-+            Dialog::About => 520.0,
-             Dialog::PinTool => 540.0,
-             _ => 520.0,
-         });
-@@ -1650,51 +1651,24 @@ fn dialog_shortcuts(ui: &mut egui::Ui) -> bool {
+ use crate::PdfCraftApp;
+ 
+-/// What the About tab shows: PdfCraft's name, blurb and version, the ArtCraft brand, and the community links.
++/// What the About tab shows: PdfCraft's name, blurb and version, and the community links.
+ fn info() -> AboutInfo {
+     let info = AboutInfo::new(
+         "PdfCraft",
+         tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."),
+         pdfcraft_engine::build_info::version(),
+-    )
+-    // EASI PDF: no ArtCraft mark or wordmark (Storyteller's brand); the framework draws only SVGs here.
+-    .built_with("Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)");
++    );
+     info.links(pdfcraft_engine::links::LINKS.iter().map(|l| AboutLink::new(tl!(l.label).to_string(), l.url).icon(IconId::new(l.icon))))
  }
  
- /// `Dialog::About` content. Returns `false` when it has its own buttons and no footer is wanted.
-+/// EASI: no Contributors or Models tabs and no upstream credits; the licences page and the shipped
-+/// LICENSE, NOTICE and ATTRIBUTION files carry them.
- fn dialog_about(ui: &mut egui::Ui, req: &mut Pending) -> bool {
-     let t = Tokens::get(ui.ctx());
--    // Tabs About · Contributors · Models.
--    let tab_id = egui::Id::unique("about_tab");
--    let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
--    ui.horizontal_wrapped(|ui| {
--        for (i, label) in ["About", "Contributors", "Models"].into_iter().enumerate() {
--            let i = i as u8;
--            if widgets::mode_tab(ui, tl!(label), tab == i).clicked() {
--                tab = i;
--            }
--        }
-+    ui.horizontal(|ui| {
-+        widgets::artcraft_mark(ui, 40.0);
-+        ui.vertical(|ui| {
-+            ui.label(egui::RichText::new("PdfCraft").font(theme::semibold(20.0)));
-+            ui.label(crate::i18n::fmt(tl!("Version {v}"), &[("v", &pdfcraft_engine::build_info::version())]));
++/// EASI PDF: About with no tabs: the mark, name, version, blurb, the two links and the credit line.
++struct About {
++    info: AboutInfo,
++    link: Option<String>,
++}
++
++impl StackDialog for About {
++    type Result = ();
++
++    fn id(&self) -> DialogId {
++        dialog_id("help.about")
++    }
++
++    fn key(&self) -> Option<&str> {
++        Some("help.about")
++    }
++
++    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<()>> {
++        let Self { info, link } = self;
++        let ok = FooterButton::new(tl!("OK"), DialogRole::Accept);
++        let shown = Dialog::new(tl!("About PdfCraft")).close_on_enter(true).buttons([ok]).show(ui, |ui, _| {
++            Stack::new().gap(Gap::Section).fill_width().show(ui, |ui, _| {
++                Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
++                    crate::brand::mark(ui, PictureSize::Thumb(ThumbSize::Small));
++                });
++                Stack::new().show(ui, |ui, _| {
++                    let _ = Text::new(info.app_name.clone()).role(TypeRole::Heading).show(ui);
++                    let version = crate::i18n::fmt(tl!("Version {v}"), &[("v", info.version.as_str())]);
++                    let _ = Text::new(version).show(ui);
++                    let _ = Text::new(info.blurb.clone()).show(ui);
++                });
++                Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
++                    for (at, item) in info.links.iter().enumerate() {
++                        let mut button = Button::new(item.label.clone()).variant(Variant::GHOST).id_salt(("link", at));
++                        if let Some(icon) = &item.icon {
++                            button = button.icon(icon.clone());
++                        }
++                        if clicked(&button.show(ui)) {
++                            *link = Some(item.url.clone());
++                        }
++                    }
++                });
++                let _ = Text::new(tl!("Part of ArtCraft.").to_string()).shade(Shade::Muted).show(ui);
++            });
 +        });
-     });
--    ui.data_mut(|d| d.insert_temp(tab_id, tab));
--    ui.separator();
--    match tab {
--        1 => crate::credits::contributors_ui(ui),
--        2 => crate::credits::models_ui(ui),
--        _ => {
--            ui.horizontal(|ui| {
--                widgets::artcraft_mark(ui, 40.0);
--                ui.vertical(|ui| {
--                    ui.label(egui::RichText::new("PdfCraft").font(theme::semibold(20.0)));
--                    ui.label(crate::i18n::fmt(tl!("Version {v}"), &[("v", &pdfcraft_engine::build_info::version())]));
--                });
--            });
--            ui.add_space(6.0);
--            ui.label(tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."));
--            ui.label(
--                egui::RichText::new(
--                    "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)",
--                )
--                .color(t.text_muted)
--                .small(),
--            );
--            ui.add_space(12.0);
--            ui.horizontal(|ui| {
--                ui.label(egui::RichText::new(tl!("Part of")).color(t.text_muted));
--                widgets::artcraft_logo(ui, 16.0);
--            });
--            ui.add_space(6.0);
--            if let Some(cmd) = widgets::community_links(ui) {
--                req.link_command = Some(cmd);
--            }
--        }
-+    ui.add_space(6.0);
-+    ui.label(tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."));
-+    ui.add_space(12.0);
-+    ui.label(egui::RichText::new(tl!("Part of ArtCraft.")).color(t.text_muted));
-+    ui.add_space(6.0);
-+    if let Some(cmd) = widgets::community_links(ui) {
-+        req.link_command = Some(cmd);
++        shown.output.result(|| ())
++    }
++}
++
+ impl PdfCraftApp {
+-    /// Opens the About window on `tab` (Help ▸ About, `help.about`).
+-    pub(crate) fn open_about(&mut self, tab: AboutTab) {
+-        crate::dialogs::host::open(self, HostedAbout::new(info(), crate::credits_data::credits()).tab(tab));
++    /// Opens the About window on `tab` (Help ▸ About, `help.about`). EASI PDF: it has one tab.
++    pub(crate) fn open_about(&mut self, _tab: AboutTab) {
++        crate::dialogs::host::open(self, About { info: info(), link: None });
      }
-     true
- }
+ 
+     /// Opens the link the user activated in the About window, the way the `help.*` link commands do.
+     pub(crate) fn about_pass(&mut self, _ctx: &egui::Context) {
+-        let Some(url) = self.dialogs.get_mut::<HostedAbout>().and_then(HostedAbout::take_link) else {
++        let Some(url) = self.dialogs.get_mut::<About>().and_then(|about| about.link.take()) else {
+             return;
+         };
+         self.open_url(&url);
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index 3153575..a692522 100644
+index 8e88867b5..31c87ad4b 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
-@@ -121,6 +121,7 @@ use dialogs::appearance;
- pub use dialogs::bookmark_styles_ui;
- use dialogs::comment_props;
- use dialogs::convert_colours_ui;
-+#[allow(unused_imports)] // EASI: only the tests use the credits now.
- use dialogs::credits;
- use dialogs::hairlines_ui;
- use dialogs::marks_ui;
-diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
-index 9fca606..fe89c75 100644
---- a/crates/ui-egui/src/widgets.rs
-+++ b/crates/ui-egui/src/widgets.rs
-@@ -647,6 +647,7 @@ fn boxpower_favicon(ctx: &egui::Context) -> egui::TextureHandle {
- }
- 
- /// EASI PDF: where ArtCraft's wordmark was, BoxPower's favicon and "EASI", sized to `height`.
-+#[allow(dead_code)] // EASI: About shows the mark and the name instead.
- pub fn artcraft_logo(ui: &mut egui::Ui, height: f32) -> Response {
-     ui.horizontal(|ui| {
-         artcraft_mark(ui, height);
+@@ -90,6 +90,7 @@ pub use workflows::ocr_verify::{OcrVerify, Phase};
+ mod app;
+ pub(crate) mod brand;
+ pub(crate) mod colour_picker;
++#[allow(dead_code)] // EASI PDF: About shows no credits tabs.
+ pub(crate) mod credits_data;
+ pub mod fonts;
+ mod frame_guard;
 diff --git a/crates/ui-egui/tests/it/links.rs b/crates/ui-egui/tests/it/links.rs
-index 636eae3..02472ef 100644
+index b9eb86eb3..5b305530f 100644
 --- a/crates/ui-egui/tests/it/links.rs
 +++ b/crates/ui-egui/tests/it/links.rs
-@@ -87,16 +87,10 @@ fn settled<'a>(h: &'a mut Harness<'static, PdfCraftApp>, label: &'a str) -> egui
+@@ -55,18 +55,20 @@ fn settled<'a>(h: &'a mut Harness<'static, PdfCraftApp>, label: &'a str) -> egui
  }
  
  #[test]
 -fn about_dialog_has_contributors_and_models_tabs() {
-+fn about_dialog_has_no_credits_tabs() {
-+    // EASI: the licences page and the shipped LICENSE, NOTICE and ATTRIBUTION files carry them.
-     let mut h = harness(|app| app.dialog = Some(Dialog::About));
+-    let mut h = harness(|app| app.set_option(&egui::Context::default(), "dialog", "about").unwrap());
 -    settled(&mut h, "Contributors").click();
 -    // The owner is always in the compiled-in credits (contributors/contributors.json), shown by username.
 -    settled(&mut h, "@echelon");
@@ -138,7 +134,20 @@ index 636eae3..02472ef 100644
 -    settled(&mut h, "Models").click();
 -    h.run_steps(4);
 -    assert!(h.query_all_by_label("Anthropic").count() >= 1);
++fn about_dialog_has_no_credits_tabs() {
++    // EASI PDF: the licences page and the shipped LICENSE, NOTICE and ATTRIBUTION files carry the credits.
++    let mut h = harness(|app| {
++        // The home card has the same links and mark; closed, every match is About's.
++        app.community_card_closed = true;
++        app.set_option(&egui::Context::default(), "dialog", "about").unwrap();
++    });
 +    settled(&mut h, "Part of ArtCraft.");
-+    assert!(h.query_by_label("Contributors").is_none());
-+    assert!(h.query_by_label("Models").is_none());
++    h.get_by_label("BoxPower");
++    for gone in ["Contributors", "Models", "@echelon", "ArtCraft"] {
++        assert!(h.query_by_label(gone).is_none(), "{gone}");
++    }
++    settled(&mut h, "PdfCraft on GitHub").click();
++    assert_eq!(crate::support::step_collecting_urls(&mut h, 3), [pdfcraft_engine::links::GITHUB.to_string()]);
  }
+ 
+ #[test]
