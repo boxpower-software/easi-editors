@@ -6,7 +6,7 @@ tag = "v0.23.0"
 [easi]
 name = "EASI PDF"
 slug = "easi-pdf"
-build = 0
+build = 1
 
 [brand]
 keep = [

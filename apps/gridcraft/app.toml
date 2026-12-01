@@ -6,7 +6,7 @@ tag = "v0.20.0"
 [easi]
 name = "EASI Sheets"
 slug = "easi-sheets"
-build = 0
+build = 1
 
 [brand]
 keep = [
