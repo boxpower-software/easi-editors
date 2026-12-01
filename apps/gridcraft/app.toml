@@ -1,17 +1,23 @@
 # EASI Sheets, from ArtCraft's GridCraft.
 [upstream]
 repo = "storytold/gridcraft"
-tag = "v0.19.1"
+tag = "v0.20.0"
 
 [easi]
 name = "EASI Sheets"
 slug = "easi-sheets"
-build = 1
+build = 0
 
 [brand]
-keep = []
+keep = [
+  'https://github\.com/storytold/gridcraft/ns/pivot/2026',  # pivot-cache extension namespace written into XLSX, matched on read
+]
 allow = []
-replace = []
+# Exact text the name rule can't reach whole, before it runs.
+replace = [
+  # The nightly channel's update notice; the web build is never the nightly.
+  ["GridCraft Nightly is updated by ArtCraft Launcher.", "EASI Sheets Nightly updates itself."],
+]
 
 [tests]
 commands = ["cargo test --quiet -p gridcraft-ui-egui --lib"]

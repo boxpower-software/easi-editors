@@ -1,9 +1,9 @@
 diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
-index 4a7193b..e2f7a70 100644
+index a59e39a4..d96b2390 100644
 --- a/apps/gridcraft-web/src/host.rs
 +++ b/apps/gridcraft-web/src/host.rs
 @@ -18,6 +18,9 @@
- //!   document, so `saveAs` is always `false`.
+ //!   `saveAs` remains `false`; it does not distinguish Save from Save As here.
  //! - `gridcraft:dirty` whenever unsaved changes appear or go away, `gridcraft:failed` when the
  //!   app couldn't start.
 +//! - EASI Sheets: `gridcraft:name` (from a `?host=parent` page): `{ name }`, the active workbook's
@@ -12,20 +12,17 @@ index 4a7193b..e2f7a70 100644
  //!
  //! In both host modes the page starts with an empty workbook instead of a sample, saves and PDF
  //! exports are handed to the page rather than downloaded, and `?author=` names the user for new
-@@ -26,8 +29,11 @@
- use std::cell::RefCell;
- use std::rc::Rc;
- 
-+use craft_web_host::Mode;
- use craft_web_host::web::{FileData, Host, Message};
+@@ -30,6 +33,8 @@ use craft_web_host::web::{FileData, Host, Message};
+ use craft_web_host::{Mode, Outgoing, file_name, message_type};
  use gridcraft_ui_egui::{Inbox, Services, SheetApp};
+ use wasm_bindgen::JsValue;
 +use wasm_bindgen::JsCast as _;
 +use wasm_bindgen::closure::Closure;
  
+ use crate::host_save::{SaveMessage, sync_saved};
  use crate::hostmode::open_name;
- 
-@@ -48,6 +54,8 @@ pub struct Bridge {
-     host: Rc<Host>,
+@@ -49,6 +54,8 @@ pub struct Bridge {
+     save_target: Rc<SaveTarget>,
      /// Names of the files handed to the host since the last frame.
      saved: Rc<RefCell<Vec<String>>>,
 +    /// File names the host gave the active workbook since the last frame (`gridcraft:name`).
@@ -33,12 +30,12 @@ index 4a7193b..e2f7a70 100644
  }
  
  impl Bridge {
-@@ -55,12 +63,13 @@ impl Bridge {
-     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
-     /// with downloads), or a parent on another origin.
-     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
--        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), saved: Rc::default() })
-+        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), saved: Rc::default(), names: Rc::default() })
+@@ -68,12 +75,13 @@ impl Bridge {
+             }
+             Mode::Page => SaveTarget::Page(canvas.clone()),
+         };
+-        Some(Self { host: Rc::new(host), save_target: Rc::new(save_target), saved: Rc::default() })
++        Some(Self { host: Rc::new(host), save_target: Rc::new(save_target), saved: Rc::default(), names: Rc::default() })
      }
  
      /// Send saved and exported files to the host instead of downloading them, and hear files
@@ -48,7 +45,7 @@ index 4a7193b..e2f7a70 100644
          self.listen(inbox, ctx);
          let bridge = self.clone();
          services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
-@@ -70,6 +79,45 @@ impl Bridge {
+@@ -83,6 +91,45 @@ impl Bridge {
          }));
      }
  
@@ -95,13 +92,13 @@ index 4a7193b..e2f7a70 100644
      pub fn set_author(app: &mut SheetApp, author: &str) {
          let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
 diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
-index 48a184c..de1cebf 100644
+index 9c352739..68b441c5 100644
 --- a/apps/gridcraft-web/src/web.rs
 +++ b/apps/gridcraft-web/src/web.rs
-@@ -158,6 +158,10 @@ impl eframe::App for WebShell {
-             });
+@@ -160,6 +160,10 @@ impl eframe::App for WebShell {
          }
          self.app.logic(ctx);
+         self.app.close_path(ctx);
 +        // EASI Sheets: file names the host gave the active workbook (`gridcraft:name`).
 +        if let Some(bridge) = &self.bridge {
 +            bridge.take_names(&mut self.app);
@@ -111,7 +108,7 @@ index 48a184c..de1cebf 100644
          if !changed.is_empty() {
 diff --git a/crates/ui-egui/src/host_name.rs b/crates/ui-egui/src/host_name.rs
 new file mode 100644
-index 0000000..a112273
+index 00000000..a1122735
 --- /dev/null
 +++ b/crates/ui-egui/src/host_name.rs
 @@ -0,0 +1,138 @@
@@ -254,11 +251,11 @@ index 0000000..a112273
 +    }
 +}
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index f2bcf3c..91bd31a 100644
+index cee822bb..153b7460 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
-@@ -37,6 +37,7 @@ pub mod formula_bar;
- mod formula_locale;
+@@ -43,6 +43,7 @@ pub mod frame;
+ pub mod framework;
  pub mod function_library;
  pub mod grid;
 +pub mod host_name;

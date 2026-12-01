@@ -1,8 +1,8 @@
 diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
-index 1108c4c..48a184c 100644
+index 428772f3..9c352739 100644
 --- a/apps/gridcraft-web/src/web.rs
 +++ b/apps/gridcraft-web/src/web.rs
-@@ -230,8 +230,15 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+@@ -233,8 +233,15 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
              }
          })),
          open_url: Some(Box::new(|url: &str| {
@@ -19,7 +19,7 @@ index 1108c4c..48a184c 100644
              {
                  // With `noopener` the new browsing context can't hold a reference back to the
                  // editor window and navigate it while the user reads the linked page. It must be a
-@@ -244,6 +251,11 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+@@ -247,6 +254,11 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
      }
  }
  

@@ -1,5 +1,5 @@
 diff --git a/crates/engine/src/cmd/spelling.rs b/crates/engine/src/cmd/spelling.rs
-index 470cf6c..09e6ad5 100644
+index 470cf6cc..09e6ad5d 100644
 --- a/crates/engine/src/cmd/spelling.rs
 +++ b/crates/engine/src/cmd/spelling.rs
 @@ -123,6 +123,10 @@ fn suggestions(w: &str) -> Vec<String> {

@@ -1,8 +1,8 @@
 diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
-index 194533d..238b512 100644
+index 01484423..20eccca7 100644
 --- a/crates/ui-egui/src/backstage.rs
 +++ b/crates/ui-egui/src/backstage.rs
-@@ -818,7 +818,7 @@ fn account(app: &mut SheetApp, ui: &mut Ui) {
+@@ -838,7 +838,7 @@ fn account(app: &mut SheetApp, ui: &mut Ui) {
          ui.vertical(|ui| {
              ui.add_space(14.0);
              ui.label(RichText::new(lang.tr("About GridCraft")).font(theme::ui_bold(13.5)).color(t.text));
@@ -12,10 +12,10 @@ index 194533d..238b512 100644
      });
  }
 diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
-index a95878e..563d009 100644
+index c48c6249..d5991d24 100644
 --- a/crates/ui-egui/src/dialogs/about.rs
 +++ b/crates/ui-egui/src/dialogs/about.rs
-@@ -1,26 +1,20 @@
+@@ -1,29 +1,23 @@
  use super::Dialog;
  
 -/// Help ▸ About GridCraft: the app, its contributors and the AI models that helped. The credits
@@ -33,8 +33,11 @@ index a95878e..563d009 100644
 -        "Contributors" => crate::credits::contributors_ui(ui),
 -        "Models" => crate::credits::models_ui(ui),
 -        _ => {
--            ui.heading("GridCraft");
--            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+-            ui.heading(crate::channel::name());
+-            ui.label(format!("Version {}", crate::channel::version()));
+-            if let Some(commit) = crate::channel::commit() {
+-                ui.label(egui::RichText::new(format!("Built from {commit}")).small());
+-            }
 -            ui.add_space(4.0);
 -            ui.label("A clean-room, open-source, Rust-native spreadsheet. Part of ArtCraft.");
 -            ui.hyperlink_to("getartcraft.com/apps/gridcraft", "https://getartcraft.com/apps/gridcraft");
@@ -43,8 +46,11 @@ index a95878e..563d009 100644
 +/// Help ▸ About GridCraft: the app, its version and where to read more. Credits live in the
 +/// open-source licences page and the LICENSE/NOTICE files shipped with the build.
 +pub(super) fn about(ui: &mut egui::Ui, _d: &mut Dialog) {
-+    ui.heading("GridCraft");
-+    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
++    ui.heading(crate::channel::name());
++    ui.label(format!("Version {}", crate::channel::version()));
++    if let Some(commit) = crate::channel::commit() {
++        ui.label(egui::RichText::new(format!("Built from {commit}")).small());
++    }
 +    ui.add_space(4.0);
 +    ui.label("A clean-room, open-source, Rust-native spreadsheet. Part of ArtCraft.");
 +    new_tab_link(ui, "getartcraft.com/apps/gridcraft", "https://getartcraft.com/apps/gridcraft");
@@ -59,7 +65,7 @@ index a95878e..563d009 100644
      }
  }
 diff --git a/crates/ui-egui/src/ribbon/automate.rs b/crates/ui-egui/src/ribbon/automate.rs
-index f254665..e17fde3 100644
+index f2546658..e17fde3d 100644
 --- a/crates/ui-egui/src/ribbon/automate.rs
 +++ b/crates/ui-egui/src/ribbon/automate.rs
 @@ -90,7 +90,7 @@ pub(super) fn automate(app: &mut SheetApp, ui: &mut Ui) {
@@ -72,10 +78,10 @@ index f254665..e17fde3 100644
      if __k.clicked() {
          app.open_dialog("about", json!({}));
 diff --git a/crates/ui-egui/tests/it/interaction.rs b/crates/ui-egui/tests/it/interaction.rs
-index 783c5e3..80ed1b7 100644
+index 20f251f9..27542e4c 100644
 --- a/crates/ui-egui/tests/it/interaction.rs
 +++ b/crates/ui-egui/tests/it/interaction.rs
-@@ -1273,14 +1273,11 @@ fn solver_results_write_the_chosen_reports() {
+@@ -1409,14 +1409,11 @@ fn solver_results_write_the_chosen_reports() {
  }
  
  #[test]
