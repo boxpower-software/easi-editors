@@ -41,11 +41,11 @@ jobs:
             branch="sync/$app-$latest"
             if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then echo "$app: $branch already open"; continue; fi
             git switch -q -c "$branch" origin/main
-            sed -i -E "s/^tag = \"$current\"/tag = \"$latest\"/; s/^build = [0-9]+/build = 1/" "$toml"
+            sed -i -E "s/^tag = \"$current\"/tag = \"$latest\"/; s/^build = [0-9]+/build = 0/" "$toml"  # a trial until `release` sets build 1
             git commit -qam "$app: update upstream to $latest"
             git push -q origin "$branch"
             gh pr create --head "$branch" --base main --title "$app: update upstream to $latest" \
-              --body "Upstream released [$latest](https://github.com/$repo/releases/tag/$latest) (we're on $current). CI shows whether our patches apply, the tests pass and the brand gate is clean; see README.md, \"Update from upstream\"."
+              --body "Upstream released [$latest](https://github.com/$repo/releases/tag/$latest) (we're on $current). It pins build 0, a trial: tag \`$app-v${latest#v}-easi.0\` to try it in EASI, then run \`tools/editors.py release $app\` for build 1. CI shows whether our patches apply, the tests pass and the brand gate is clean; if a patch fails, run \`tools/editors.py rebase $app\` on this branch. See README.md, \"Update from upstream\"."
             # PRs opened with GITHUB_TOKEN don't trigger workflows; start the build directly.
             gh workflow run build.yml --ref "$branch" -f app="$app"
             git switch -q --detach origin/main
