@@ -1,28 +1,27 @@
 diff --git a/crates/dwg/Cargo.toml b/crates/dwg/Cargo.toml
-index 23d1c82..b0a4a8a 100644
+index d2bc8ffff..416afcdd7 100644
 --- a/crates/dwg/Cargo.toml
 +++ b/crates/dwg/Cargo.toml
-@@ -17,3 +17,8 @@ log = { workspace = true }
+@@ -14,3 +14,8 @@ workspace = true
  [target.'cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))'.dependencies]
- # MPL-2.0: used as an unmodified dependency only (see plan/adr/0001 and NOTICE).
- acadrust = "0.6.6"
+ acadrust = { workspace = true }
+ log = { workspace = true }
 +
 +# EASI CAD: the web build reads and writes DWG in-process. acadrust's default `parallel`
 +# feature (rayon) would spawn threads, which wasm32-unknown-unknown can't.
 +[target.'cfg(target_arch = "wasm32")'.dependencies]
-+acadrust = { version = "0.6.6", default-features = false }
++acadrust = { version = "=0.6.6", default-features = false }
 diff --git a/crates/dwg/build.rs b/crates/dwg/build.rs
-index e97782a..5929e6f 100644
+index e97782ab4..8fc873aca 100644
 --- a/crates/dwg/build.rs
 +++ b/crates/dwg/build.rs
-@@ -1,12 +1,20 @@
+@@ -1,12 +1,19 @@
  //! Sets `no_dwg_bridge` on the targets built without acadrust (see Cargo.toml): the DWG functions
  //! there return an error that says to use DXF.
- 
 +//!
 +//! EASI CAD: wasm32 keeps the bridge and sets `no_dwg_worker` instead. A browser has no child
 +//! processes, so the reader and writer run in-process there, under tighter size limits.
-+
+ 
  fn main() {
      println!("cargo:rerun-if-changed=build.rs");
      println!("cargo::rustc-check-cfg=cfg(no_dwg_bridge)");
@@ -38,10 +37,10 @@ index e97782a..5929e6f 100644
 +    }
  }
 diff --git a/crates/dwg/src/lib.rs b/crates/dwg/src/lib.rs
-index 4d1eee2..49ac47f 100644
+index 548710df2..9f882fe92 100644
 --- a/crates/dwg/src/lib.rs
 +++ b/crates/dwg/src/lib.rs
-@@ -62,9 +62,9 @@ fn mb(n: u64) -> String {
+@@ -71,9 +71,9 @@ fn mb(n: u64) -> String {
      if m >= 100.0 { format!("{m:.0} MB") } else { format!("{m:.1} MB") }
  }
  
@@ -50,10 +49,10 @@ index 4d1eee2..49ac47f 100644
  pub mod worker;
 -#[cfg(not(no_dwg_bridge))]
 +#[cfg(not(any(no_dwg_bridge, no_dwg_worker)))]
- pub use worker::{WORKER_ARG, crash_worker_for_test, decode, encode_as, encode_kept_noted, encode_noted, serve_if_asked, use_own_worker, use_worker};
- #[cfg(not(no_dwg_bridge))]
- mod proxy_transport;
-@@ -1556,27 +1556,42 @@ fn unsupported(version: &str) -> String {
+ pub use worker::{
+     WORKER_ARG, allow_in_process, crash_worker_for_test, decode, encode_as, encode_kept_noted, encode_noted, serve_if_asked, use_own_worker,
+     use_worker,
+@@ -1657,29 +1657,44 @@ fn unsupported(version: &str) -> String {
  const NO_BRIDGE_BUILD: &str = if cfg!(target_arch = "wasm32") { "web" } else { "FreeBSD aarch64" };
  
  /// There's no worker without a bridge.
@@ -68,6 +67,9 @@ index 4d1eee2..49ac47f 100644
 -#[cfg(no_dwg_bridge)]
 +#[cfg(any(no_dwg_bridge, no_dwg_worker))]
  pub fn use_own_worker() {}
+-#[cfg(no_dwg_bridge)]
++#[cfg(any(no_dwg_bridge, no_dwg_worker))]
+ pub fn allow_in_process() {}
 -#[cfg(no_dwg_bridge)]
 +#[cfg(any(no_dwg_bridge, no_dwg_worker))]
  pub fn decode(bytes: &[u8], limits: Limits) -> Result<(Vec<u8>, Vec<String>), String> {

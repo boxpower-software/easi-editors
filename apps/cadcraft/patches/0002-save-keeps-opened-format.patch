@@ -1,8 +1,8 @@
 diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
-index e0b3c50..2f46e26 100644
+index 2176fddb..e72debf6 100644
 --- a/crates/ui-egui/src/menus.rs
 +++ b/crates/ui-egui/src/menus.rs
-@@ -370,6 +370,14 @@ fn should_pick_file_path(id: &str, params: &Value) -> bool {
+@@ -385,6 +385,14 @@ fn should_pick_file_path(id: &str, params: &Value) -> bool {
  /// they report the loss in their result instead.
  fn user_qsave(app: &mut CadApp) -> Option<Result<Value, String>> {
      if app.session.state().is_ok_and(|s| s.path.is_none()) {
@@ -17,7 +17,7 @@ index e0b3c50..2f46e26 100644
          return run_ui_command(app, "ui.saveas", &Value::Null);
      }
      app.hold_lossy_save().then_some(Ok(Value::Null))
-@@ -600,6 +608,19 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
+@@ -644,6 +652,19 @@ fn suggested_save_format(params: &Value, default: crate::SaveFormat) -> Result<c
  
  /// SAVEAS parameters for a path picked in the Save dialog: a drawing that has no file yet is saved
  /// in the default save version; one opened from a file keeps that file's version.
@@ -37,7 +37,7 @@ index e0b3c50..2f46e26 100644
  fn saveas_params(ui: &crate::UiState, session: &cadcraft_engine::Session, path: &str) -> Value {
      let untitled = session.state().is_ok_and(|s| s.path.is_none());
      match crate::SaveVersion::parse(&ui.save_version) {
-@@ -971,6 +992,16 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
+@@ -1073,6 +1094,16 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
  
  #[cfg(test)]
  mod tests {

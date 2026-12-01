@@ -1,8 +1,8 @@
 diff --git a/crates/engine/src/session/interactive.rs b/crates/engine/src/session/interactive.rs
-index 273ce08..e127844 100644
+index 7ac40109..b56d19a9 100644
 --- a/crates/engine/src/session/interactive.rs
 +++ b/crates/engine/src/session/interactive.rs
-@@ -416,9 +416,20 @@ impl Session {
+@@ -548,9 +548,20 @@ impl Session {
      pub(super) fn after_command(&mut self, before: Option<&Arc<Drawing>>, uid: Option<u64>, ok: bool) {
          #[cfg(test)]
          crate::guard::tests::panic_if_armed();
@@ -25,7 +25,7 @@ index 273ce08..e127844 100644
      fn resume_suspended(&mut self) {
 diff --git a/crates/engine/tests/opened_drawing_is_saved.rs b/crates/engine/tests/opened_drawing_is_saved.rs
 new file mode 100644
-index 0000000..b42e6ee
+index 00000000..b42e6eef
 --- /dev/null
 +++ b/crates/engine/tests/opened_drawing_is_saved.rs
 @@ -0,0 +1,26 @@

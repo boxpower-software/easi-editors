@@ -1,8 +1,8 @@
 diff --git a/crates/dxf/src/lib.rs b/crates/dxf/src/lib.rs
-index 6de74d3..ce93a1a 100644
+index 5dd52af53..afacf1ffe 100644
 --- a/crates/dxf/src/lib.rs
 +++ b/crates/dxf/src/lib.rs
-@@ -23,7 +23,9 @@ pub enum DxfError {
+@@ -30,7 +30,9 @@ pub enum DxfError {
      Eof,
      /// More group codes than [`MAX_TAGS`]: `tags` is the count found (or the count read when the
      /// limit was reached), `limit` the maximum.

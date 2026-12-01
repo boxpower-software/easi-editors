@@ -1,8 +1,8 @@
 diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
-index fcd8713..2b10620 100644
+index 789f7763..2793c80b 100644
 --- a/crates/ui-egui/src/dialogs.rs
 +++ b/crates/ui-egui/src/dialogs.rs
-@@ -320,44 +320,35 @@ fn units(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
+@@ -332,45 +332,36 @@ fn units(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
      }
  }
  
@@ -32,7 +32,8 @@ index fcd8713..2b10620 100644
 -                1 => crate::credits::contributors_ui(ui),
 -                2 => crate::credits::models_ui(ui),
 -                _ => {
--                    ui.heading(crate::tl!("CADCraft"));
+-                    // The channel name, so a Nightly bug report names the channel it came from.
+-                    ui.heading(crate::os_window::drawn_name());
 -                    ui.label(crate::tf!("Version {version}", version = env!("CARGO_PKG_VERSION")));
 -                    ui.label(crate::tl!("Computer-aided design and drafting: an open-source, clean-room CAD application written in pure Rust."));
 -                    ui.add_space(6.0);
@@ -43,7 +44,8 @@ index fcd8713..2b10620 100644
 -                    ui.label(RichText::new(crate::tl!("MIT OR Apache-2.0. Not affiliated with Autodesk, Inc.")).small().color(t.text_faint));
 -                }
 -            }
-+            ui.heading(crate::tl!("CADCraft"));
++            // The channel name, so a Nightly bug report names the channel it came from.
++            ui.heading(crate::os_window::drawn_name());
 +            ui.label(crate::tf!("Version {version}", version = env!("CARGO_PKG_VERSION")));
 +            ui.label(crate::tl!("Computer-aided design and drafting: an open-source, clean-room CAD application written in pure Rust."));
 +            ui.add_space(6.0);

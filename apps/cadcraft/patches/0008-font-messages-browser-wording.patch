@@ -1,8 +1,8 @@
 diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
-index 2f46e26..6d307ec 100644
+index e72debf6..2f89f3cf 100644
 --- a/crates/ui-egui/src/menus.rs
 +++ b/crates/ui-egui/src/menus.rs
-@@ -331,6 +331,18 @@ fn run_language_command(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
+@@ -345,6 +345,18 @@ fn run_language_command(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
      };
      app.ui.interface_language = preference;
      let shown = app.language();

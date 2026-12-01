@@ -1,6 +1,6 @@
 diff --git a/crates/ui-egui/src/data_names.rs b/crates/ui-egui/src/data_names.rs
 new file mode 100644
-index 0000000..774f564
+index 00000000..774f564d
 --- /dev/null
 +++ b/crates/ui-egui/src/data_names.rs
 @@ -0,0 +1,27 @@
@@ -32,31 +32,31 @@ index 0000000..774f564
 +    }
 +}
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index 41787b0..ba3840a 100644
+index a165fb33..861bcaab 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
-@@ -36,6 +36,7 @@ pub mod fault;
- // The Find and Replace window behind the FIND command.
+@@ -41,6 +41,7 @@ pub mod arraydlg;
  pub mod finddlg;
  pub mod hatchdlg;
+ mod line_editor;
 +mod data_names;
  mod mtext_editor;
  mod panel_state;
  pub mod spacemouse;
 diff --git a/crates/ui-egui/src/managers.rs b/crates/ui-egui/src/managers.rs
-index e1bafb0..d72d2e3 100644
+index 0a588488..82c20677 100644
 --- a/crates/ui-egui/src/managers.rs
 +++ b/crates/ui-egui/src/managers.rs
-@@ -608,7 +608,7 @@ fn page_rows(
+@@ -682,7 +682,7 @@ fn page_rows(
  ) -> Option<(&'static str, Value)> {
      let mut change = None;
      ui.label("Printer/plotter");
--    craft_ui::ComboBox::from_id_salt(salt.with("device")).selected_text(device_label(page)).width(190.0).show_ui(ui, |ui| {
-+    craft_ui::ComboBox::from_id_salt(salt.with("device")).selected_text(crate::data_names::shown(device_label(page))).width(190.0).show_ui(ui, |ui| {
+-    egui::ComboBox::from_id_salt(salt.with("device")).selected_text(device_label(page)).width(190.0).show_ui(ui, |ui| {
++    egui::ComboBox::from_id_salt(salt.with("device")).selected_text(crate::data_names::shown(device_label(page))).width(190.0).show_ui(ui, |ui| {
          if ui.selectable_label(device_label(page) == "None", "None").on_hover_text("PDF on the paper chosen below").clicked()
              && device_label(page) != "None"
          {
-@@ -616,7 +616,7 @@ fn page_rows(
+@@ -690,7 +690,7 @@ fn page_rows(
          }
          for dev in choices.devices.iter() {
              let on = dev.name.eq_ignore_ascii_case(&page.device);
@@ -66,12 +66,12 @@ index e1bafb0..d72d2e3 100644
              {
                  change = Some(("device", json!(dev.name)));
 diff --git a/crates/ui-egui/src/mtext_editor.rs b/crates/ui-egui/src/mtext_editor.rs
-index 941940e..8eb8163 100644
+index e0741143..ada2fa19 100644
 --- a/crates/ui-egui/src/mtext_editor.rs
 +++ b/crates/ui-egui/src/mtext_editor.rs
 @@ -253,10 +253,10 @@ fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
          let shown = cur.font.clone().unwrap_or_else(|| st.fmt.base_font.clone());
-         craft_ui::ComboBox::from_id_salt("mtext_font")
+         egui::ComboBox::from_id_salt("mtext_font")
              .width(120.0)
 -            .selected_text(shown.clone())
 +            .selected_text(crate::data_names::shown(&shown))

@@ -1,5 +1,5 @@
 diff --git a/apps/cadcraft-web/src/host.rs b/apps/cadcraft-web/src/host.rs
-index dc9ba93..8981914 100644
+index dc9ba932..89819141 100644
 --- a/apps/cadcraft-web/src/host.rs
 +++ b/apps/cadcraft-web/src/host.rs
 @@ -17,6 +17,9 @@
@@ -89,7 +89,7 @@ index dc9ba93..8981914 100644
      /// appear or go away. The crate does not repeat a state it already reported, so this is
      /// idempotent.
 diff --git a/apps/cadcraft-web/src/main.rs b/apps/cadcraft-web/src/main.rs
-index 3d1c00d..db438ea 100644
+index 14e53285..5a010ce4 100644
 --- a/apps/cadcraft-web/src/main.rs
 +++ b/apps/cadcraft-web/src/main.rs
 @@ -45,6 +45,10 @@ mod web {
@@ -103,7 +103,7 @@ index 3d1c00d..db438ea 100644
              self.0.system_animations = self.3.as_ref().map(|reduced| !reduced.matches());
              self.0.logic(ctx);
              let drawing = self.0.session.state().ok();
-@@ -198,6 +202,7 @@ mod web {
+@@ -213,6 +217,7 @@ mod web {
                          }));
                          let host = app_bridge.inspect(|bridge| {
                              bridge.listen(inbox.clone());
@@ -113,7 +113,7 @@ index 3d1c00d..db438ea 100644
                          let reduced_motion = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
 diff --git a/crates/ui-egui/src/host_name.rs b/crates/ui-egui/src/host_name.rs
 new file mode 100644
-index 0000000..38981fd
+index 00000000..38981fd7
 --- /dev/null
 +++ b/crates/ui-egui/src/host_name.rs
 @@ -0,0 +1,149 @@
@@ -267,13 +267,13 @@ index 0000000..38981fd
 +    }
 +}
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index ba3840a..fb3119d 100644
+index 861bcaab..3f747469 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
-@@ -36,6 +36,7 @@ pub mod fault;
- // The Find and Replace window behind the FIND command.
+@@ -41,6 +41,7 @@ pub mod arraydlg;
  pub mod finddlg;
  pub mod hatchdlg;
+ mod line_editor;
 +pub mod host_name;
  mod data_names;
  mod mtext_editor;

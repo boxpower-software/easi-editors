@@ -1,12 +1,12 @@
 # EASI CAD, from ArtCraft's CADCraft.
 [upstream]
 repo = "storytold/cadcraft"
-tag = "v0.20.1"
+tag = "v0.21.0"
 
 [easi]
 name = "EASI CAD"
 slug = "easi-cad"
-build = 1          # <upstream version>-easi.<build>; bump for each release of ours
+build = 0          # <upstream version>-easi.<build>; bump for each release of ours
 
 [brand]
 # Upstream's name stays only where it is data: written into drawings and read back.
@@ -28,7 +28,8 @@ replace = [
 [tests]
 commands = [
   "cargo test --quiet -p cadcraft-ui-egui --lib",
-  "cargo test --quiet -p cadcraft-dwg",
+  # craft-dwg (craft-libs since 0.21) with our craft-libs patches, from the checkout prepare made.
+  "cargo test --quiet --manifest-path ../craft-libs/Cargo.toml -p craft-dwg",
   "cargo check --quiet -p cadcraft-io --target wasm32-unknown-unknown",
 ]
 skip = []
