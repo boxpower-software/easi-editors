@@ -1,5 +1,5 @@
 diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
-index c2f23ee..7b3beb1 100644
+index a62a6ddb..f7dc204c 100644
 --- a/crates/ui-egui/src/chrome.rs
 +++ b/crates/ui-egui/src/chrome.rs
 @@ -14,6 +14,10 @@ pub(crate) fn dictionary_problem(lang: &str, unreadable: &Option<(std::path::Pat

@@ -1,5 +1,5 @@
 diff --git a/crates/engine/src/sample.rs b/crates/engine/src/sample.rs
-index db27194..e3e8bd9 100644
+index db271942..e3e8bd95 100644
 --- a/crates/engine/src/sample.rs
 +++ b/crates/engine/src/sample.rs
 @@ -113,7 +113,8 @@ pub fn sample_document() -> Document {

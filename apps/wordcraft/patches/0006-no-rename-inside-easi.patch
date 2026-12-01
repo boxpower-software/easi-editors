@@ -1,5 +1,5 @@
 diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
-index 16c4237..3ee0ff9 100644
+index 2fbe12b2..6aa65e1e 100644
 --- a/crates/ui-egui/src/app/commands.rs
 +++ b/crates/ui-egui/src/app/commands.rs
 @@ -28,6 +28,11 @@ impl WordApp {
@@ -11,11 +11,11 @@ index 16c4237..3ee0ff9 100644
 +        if id == "file.rename" && self.services.host_save.is_some() {
 +            return Err(tl!("The page that keeps this file names it: rename it there.").to_string());
 +        }
-         // Comment text still being typed is written first, so a save or export has it and a
-         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
-         // part of it: saving and exporting go on without it (the refusal stays on the status
+         // While Markdown Source is open, Undo and Redo work on its typing, as Ctrl+Z does there.
+         if matches!(id, "edit.undo" | "edit.redo") && self.session.md_source.is_some() {
+             return crate::md_source::undo(self, id == "edit.redo");
 diff --git a/crates/ui-egui/src/app/host_name.rs b/crates/ui-egui/src/app/host_name.rs
-index 469cf9a..8787d37 100644
+index 469cf9aa..8787d370 100644
 --- a/crates/ui-egui/src/app/host_name.rs
 +++ b/crates/ui-egui/src/app/host_name.rs
 @@ -97,4 +97,17 @@ mod tests {
@@ -37,10 +37,10 @@ index 469cf9a..8787d37 100644
 +    }
  }
 diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
-index 7b3beb1..a02cab1 100644
+index f7dc204c..ea19781c 100644
 --- a/crates/ui-egui/src/chrome.rs
 +++ b/crates/ui-egui/src/chrome.rs
-@@ -431,10 +431,13 @@ pub fn title_bar(app: &mut WordApp, ui: &mut Ui) {
+@@ -439,10 +439,13 @@ pub fn title_bar(app: &mut WordApp, ui: &mut Ui) {
              let w = text_width(ui.painter(), &shown, &font, track, t.text);
              if available > 24.0 {
                  let rect = Rect::from_center_size(pos2(cx, full.center().y), vec2(w + 8.0, control_h));
@@ -59,7 +59,7 @@ index 7b3beb1..a02cab1 100644
  
                  paint_text(
 diff --git a/crates/ui-egui/src/widgets/buttons.rs b/crates/ui-egui/src/widgets/buttons.rs
-index 237f981..040716c 100644
+index 420b8d5b..dd6c5f61 100644
 --- a/crates/ui-egui/src/widgets/buttons.rs
 +++ b/crates/ui-egui/src/widgets/buttons.rs
 @@ -20,6 +20,11 @@ pub const LABEL_LINE_H: f32 = 14.0;

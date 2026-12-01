@@ -1,10 +1,10 @@
 diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
-index 8f20dc4..19f3268 100644
+index 3a9f6056..2540935f 100644
 --- a/crates/ui-egui/src/dialogs.rs
 +++ b/crates/ui-egui/src/dialogs.rs
-@@ -315,7 +315,7 @@ pub enum Dialog {
-         #[serde(skip)]
-         note: String,
+@@ -327,7 +327,7 @@ pub enum Dialog {
+         /// "Don't show this again".
+         dont_show: bool,
      },
 -    /// Tabs: 0 About, 1 Contributors, 2 Models.
 +    /// Tabs: 0 About, 1 Contributors, 2 Models, 3 Language data (EASI: 1 and 2 show About).
@@ -12,10 +12,10 @@ index 8f20dc4..19f3268 100644
          tab: u8,
      },
 diff --git a/crates/ui-egui/src/dialogs/dispatch.rs b/crates/ui-egui/src/dialogs/dispatch.rs
-index ae4fca4..36c32b2 100644
+index fa08d111..246c38c0 100644
 --- a/crates/ui-egui/src/dialogs/dispatch.rs
 +++ b/crates/ui-egui/src/dialogs/dispatch.rs
-@@ -1161,24 +1161,35 @@ fn about_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
+@@ -1194,24 +1194,35 @@ fn about_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
          return false;
      };
      ui.set_width(820.0);
@@ -62,12 +62,12 @@ index ae4fca4..36c32b2 100644
              ui.label(egui::RichText::new(tl!("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.")).small().weak());
          }
 diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
-index 0e7099a..ae7de03 100644
+index 77a97bf0..1af23e7d 100644
 --- a/crates/ui-egui/src/tests.rs
 +++ b/crates/ui-egui/src/tests.rs
-@@ -8154,3 +8154,16 @@ fn recent_list_edits_work_without_a_document() {
-     assert_eq!(a.run("ui.recentRemove", json!({"path": "/tmp/alpha.docx"})).unwrap()["removed"], 1);
-     assert_eq!(a.run("ui.recentClear", json!({})).unwrap()["removed"], 0);
+@@ -9080,3 +9080,16 @@ fn mouse_wheel_scroll_speed_does_not_alter_ctrl_wheel_zoom_distance() {
+             .drop_without_applying_deltas();
+     }
  }
 +
 +/// EASI: About has no Contributors or Models tabs; their dialog names open About itself.

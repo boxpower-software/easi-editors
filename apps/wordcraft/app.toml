@@ -1,12 +1,12 @@
 # EASI Word, from ArtCraft's WordCraft.
 [upstream]
 repo = "storytold/wordcraft"
-tag = "v0.18.1"
+tag = "v0.19.1"
 
 [easi]
 name = "EASI Word"
 slug = "easi-word"
-build = 1
+build = 0
 
 [brand]
 keep = [

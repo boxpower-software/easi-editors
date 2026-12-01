@@ -1,5 +1,5 @@
 diff --git a/apps/wordcraft-web/src/host.rs b/apps/wordcraft-web/src/host.rs
-index 5977fd8..ec6e1a9 100644
+index 5977fd80..ec6e1a9a 100644
 --- a/apps/wordcraft-web/src/host.rs
 +++ b/apps/wordcraft-web/src/host.rs
 @@ -23,6 +23,11 @@
@@ -91,7 +91,7 @@ index 5977fd8..ec6e1a9 100644
      fn listen(&self, inbox: Inbox, ctx: egui::Context) {
          self.host.listen(move |message| {
 diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
-index fb808de..5e5131c 100644
+index b6f765d0..d683b266 100644
 --- a/apps/wordcraft-web/src/web.rs
 +++ b/apps/wordcraft-web/src/web.rs
 @@ -73,8 +73,10 @@ pub fn start() {
@@ -105,7 +105,7 @@ index fb808de..5e5131c 100644
                      }
                      let control = crate::api::install(cc.egui_ctx.clone());
                      let mut app = WordApp::new(session, services).with_control(control);
-@@ -104,7 +106,7 @@ pub fn start() {
+@@ -105,7 +107,7 @@ pub fn start() {
                          crate::host::Bridge::set_author(&mut app, &author);
                          prefs.keep_own_author(&app.session.author, &own);
                      }
@@ -114,7 +114,7 @@ index fb808de..5e5131c 100644
                  }),
              )
              .await;
-@@ -139,6 +141,8 @@ struct WebShell {
+@@ -140,6 +142,8 @@ struct WebShell {
      inbox: Inbox,
      messages: Rc<RefCell<Vec<String>>>,
      prefs: crate::prefs::PrefsSync,
@@ -123,7 +123,7 @@ index fb808de..5e5131c 100644
  }
  
  fn local_storage() -> Option<web_sys::Storage> {
-@@ -160,6 +164,10 @@ impl eframe::App for WebShell {
+@@ -161,6 +165,10 @@ impl eframe::App for WebShell {
              self.app.status(msg);
          }
          self.app.logic(ctx);
@@ -135,7 +135,7 @@ index fb808de..5e5131c 100644
          if let Some(json) = self.prefs.changed(&self.app) {
              match local_storage() {
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
-index b2533e5..30e02aa 100644
+index 96dba9b1..e6d4760a 100644
 --- a/crates/ui-egui/src/app.rs
 +++ b/crates/ui-egui/src/app.rs
 @@ -17,6 +17,7 @@ mod files;
@@ -148,7 +148,7 @@ index b2533e5..30e02aa 100644
  mod prefs;
 diff --git a/crates/ui-egui/src/app/host_name.rs b/crates/ui-egui/src/app/host_name.rs
 new file mode 100644
-index 0000000..469cf9a
+index 00000000..469cf9aa
 --- /dev/null
 +++ b/crates/ui-egui/src/app/host_name.rs
 @@ -0,0 +1,100 @@
