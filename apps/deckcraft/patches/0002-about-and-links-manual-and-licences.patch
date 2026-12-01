@@ -1,5 +1,5 @@
 diff --git a/crates/ui-egui/src/backstage/files.rs b/crates/ui-egui/src/backstage/files.rs
-index 4b7cec6..4e2895e 100644
+index 4b7cec66..4e2895ed 100644
 --- a/crates/ui-egui/src/backstage/files.rs
 +++ b/crates/ui-egui/src/backstage/files.rs
 @@ -252,7 +252,10 @@ pub(super) fn home(app: &mut SlideApp, ui: &mut Ui, bs: &mut Backstage, out: &mu
@@ -15,10 +15,10 @@ index 4b7cec6..4e2895e 100644
  
  /// New: a blank presentation, then every theme and starter template, with a search box.
 diff --git a/crates/ui-egui/src/backstage/info.rs b/crates/ui-egui/src/backstage/info.rs
-index 3ddbda1..14da97c 100644
+index 5a9ed4aa..28f72ba2 100644
 --- a/crates/ui-egui/src/backstage/info.rs
 +++ b/crates/ui-egui/src/backstage/info.rs
-@@ -219,11 +219,14 @@ pub(super) fn about(app: &mut SlideApp, ui: &mut Ui) {
+@@ -223,11 +223,14 @@ pub(super) fn about(app: &mut SlideApp, ui: &mut Ui) {
              dim(ui, &crate::dialogs::version_line());
              dim(ui, "Open source under MIT OR Apache-2.0. Not affiliated with Microsoft.");
              ui.add_space(14.0);
@@ -38,7 +38,7 @@ index 3ddbda1..14da97c 100644
          ui.add_space(40.0);
          ui.vertical(|ui| {
 diff --git a/crates/ui-egui/src/backstage/tests.rs b/crates/ui-egui/src/backstage/tests.rs
-index a21cd3c..9601a73 100644
+index bd580553..087368d3 100644
 --- a/crates/ui-egui/src/backstage/tests.rs
 +++ b/crates/ui-egui/src/backstage/tests.rs
 @@ -168,7 +168,7 @@ fn every_page_renders() {
@@ -50,7 +50,7 @@ index a21cd3c..9601a73 100644
      ];
      for (p, marker) in checks {
          h.state_mut().run("app.backstage", json!({"page": p.id()})).unwrap();
-@@ -776,14 +776,12 @@ fn about_has_product_links_and_credits_without_account_controls() {
+@@ -834,14 +834,12 @@ fn about_has_product_links_and_credits_without_account_controls() {
      h.run_steps(3);
      assert_eq!(page(&h), Some(Page::About));
      assert!(h.query_by_label("User Information").is_none());
@@ -71,7 +71,7 @@ index a21cd3c..9601a73 100644
  
  /// At the 900-point minimum window width the About columns stack and Appearance stays on the page.
 diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
-index 037a6ba..bcd623a 100644
+index 6b1f88e3..8f389ee4 100644
 --- a/crates/ui-egui/src/dialogs/about.rs
 +++ b/crates/ui-egui/src/dialogs/about.rs
 @@ -1,21 +1,6 @@
@@ -143,10 +143,10 @@ index 037a6ba..bcd623a 100644
 +    fn about_dialog_has_links_and_no_credits_tabs() {
          let mut app = SlideApp::new(deckcraft_engine::Session::with_new(), Services::default());
          app.dialog = Some(Dialog::new("about"));
-         let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
-@@ -90,31 +72,10 @@ mod about_credits_tests {
-             app,
-         );
+         let mut h = Harness::builder()
+@@ -94,31 +76,10 @@ mod about_credits_tests {
+                 app,
+             );
          h.run_steps(4);
 -        assert_eq!(tab_of(&h), "about");
 -        for label in ["Contributors", "Models", "About", "Models", "Contributors"] {
@@ -182,7 +182,7 @@ index 037a6ba..bcd623a 100644
      }
  }
 diff --git a/crates/ui-egui/src/dialogs/body.rs b/crates/ui-egui/src/dialogs/body.rs
-index 932cd46..21e43da 100644
+index bcbc2608..c62d2566 100644
 --- a/crates/ui-egui/src/dialogs/body.rs
 +++ b/crates/ui-egui/src/dialogs/body.rs
 @@ -1,4 +1,4 @@
@@ -191,7 +191,7 @@ index 932cd46..21e43da 100644
  use super::alt_text::alt_text_starts_decorative;
  use super::columns::columns_dialog;
  use super::date_time::{date_rows, date_time_dialog};
-@@ -1270,22 +1270,9 @@ fn dlg_smartart(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
+@@ -1274,22 +1274,9 @@ fn dlg_smartart(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
      ok || cancel
  }
  

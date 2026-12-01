@@ -1,5 +1,5 @@
 diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
-index d264b13..f5dd470 100644
+index d264b13c..f5dd4705 100644
 --- a/apps/deckcraft-web/src/host.rs
 +++ b/apps/deckcraft-web/src/host.rs
 @@ -20,8 +20,8 @@
@@ -14,10 +14,10 @@ index d264b13..f5dd470 100644
  //!     now that file; the next Save sends its name with `false`.
  //!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
 diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
-index 3ec5920..b4a5461 100644
+index 5d2d49d3..f71080eb 100644
 --- a/crates/ui-egui/src/app/files.rs
 +++ b/crates/ui-egui/src/app/files.rs
-@@ -506,7 +506,7 @@ impl SlideApp {
+@@ -513,7 +513,7 @@ impl SlideApp {
      /// Saves to the page that keeps the files ([`Services::host_save`](crate::Services::host_save)).
      /// Save (`ext` `None`) writes the presentation's own file (the one the page sent, or the
      /// last one saved there) in that file's format, as the desktop app does; a presentation with
@@ -26,7 +26,7 @@ index 3ec5920..b4a5461 100644
      /// As (`pptx`, `deckcraft`) is a new file named after the presentation. Once the page has the
      /// bytes, the presentation is saved and that name is its file. Returns the name, or why it
      /// wasn't saved (also shown in the status bar).
-@@ -516,7 +516,7 @@ impl SlideApp {
+@@ -523,7 +523,7 @@ impl SlideApp {
          let own = d.path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string());
          let (name, save_as) = match (ext, own) {
              (None, Some(own)) => (own, false),
@@ -36,7 +36,7 @@ index 3ec5920..b4a5461 100644
          let saved = save_bytes(&d.doc, format_for_path(&name)).map_err(|e| e.to_string()).and_then(|bytes| {
              let host = self.services.host_save.as_mut().ok_or("no page to save to")?;
 diff --git a/crates/ui-egui/src/host_save_tests.rs b/crates/ui-egui/src/host_save_tests.rs
-index 78fad53..c12fe16 100644
+index 78fad53e..c12fe161 100644
 --- a/crates/ui-egui/src/host_save_tests.rs
 +++ b/crates/ui-egui/src/host_save_tests.rs
 @@ -87,7 +87,7 @@ fn host_saves_go_back_to_the_opened_file() {

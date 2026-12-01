@@ -1,5 +1,5 @@
 diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
-index f5dd470..b67bf38 100644
+index f5dd4705..b67bf383 100644
 --- a/apps/deckcraft-web/src/host.rs
 +++ b/apps/deckcraft-web/src/host.rs
 @@ -26,6 +26,12 @@
@@ -96,10 +96,10 @@ index f5dd470..b67bf38 100644
 +    }
  }
 diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
-index b4a5461..67d8fa3 100644
+index f71080eb..15144510 100644
 --- a/crates/ui-egui/src/app/files.rs
 +++ b/crates/ui-egui/src/app/files.rs
-@@ -535,6 +535,26 @@ impl SlideApp {
+@@ -542,6 +542,26 @@ impl SlideApp {
          }
      }
  
@@ -127,7 +127,7 @@ index b4a5461..67d8fa3 100644
      /// It opens as File › Open opens it on the desktop: a presentation as itself, an outline
      /// (.txt, .md, .rtf) as a new untitled presentation. The name is the presentation's file only
 diff --git a/crates/ui-egui/src/host_save_tests.rs b/crates/ui-egui/src/host_save_tests.rs
-index c12fe16..921344c 100644
+index c12fe161..921344ce 100644
 --- a/crates/ui-egui/src/host_save_tests.rs
 +++ b/crates/ui-egui/src/host_save_tests.rs
 @@ -211,3 +211,53 @@ fn a_damaged_file_from_the_page_saves_as_a_new_repaired_file() {
