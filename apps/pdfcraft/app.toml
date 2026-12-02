@@ -1,12 +1,12 @@
 # EASI PDF, from ArtCraft's PdfCraft.
 [upstream]
 repo = "storytold/pdfcraft"
-tag = "v0.23.0"
+tag = "v0.23.1"
 
 [easi]
 name = "EASI PDF"
 slug = "easi-pdf"
-build = 1
+build = 0
 
 [brand]
 keep = [
