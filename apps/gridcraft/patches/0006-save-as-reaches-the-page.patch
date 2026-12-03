@@ -1,0 +1,195 @@
+diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
+index d96b239..e66bf04 100644
+--- a/apps/gridcraft-web/src/host.rs
++++ b/apps/gridcraft-web/src/host.rs
+@@ -15,7 +15,8 @@
+ //! - `gridcraft:save` (to the host): `{ name, saveAs, bytes, export }` for every file GridCraft
+ //!   would otherwise download. With `export: false`, the host stores the XLSX workbook; with
+ //!   `export: true`, it stores a separate file (such as a PDF) without replacing the workbook.
+-//!   `saveAs` remains `false`; it does not distinguish Save from Save As here.
++//!   `saveAs` is `true` for File › Save As's workbook (EASI Sheets: the host asks for the new
++//!   file's name and keeps it beside the one it opened) and `false` for every other save.
+ //! - `gridcraft:dirty` whenever unsaved changes appear or go away, `gridcraft:failed` when the
+ //!   app couldn't start.
+ //! - EASI Sheets: `gridcraft:name` (from a `?host=parent` page): `{ name }`, the active workbook's
+@@ -85,7 +86,13 @@ impl Bridge {
+         self.listen(inbox, ctx);
+         let bridge = self.clone();
+         services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
+-            if let Err(e) = bridge.post_save(name, bytes) {
++            if let Err(e) = bridge.post_save(SaveMessage::new(name, bytes)) {
++                log::error!("couldn't hand {name} to the page: {e}");
++            }
++        }));
++        let bridge = self.clone();
++        services.host_save_as = Some(Box::new(move |name: &str, bytes: &[u8]| {
++            if let Err(e) = bridge.post_save(SaveMessage::save_as(name, bytes)) {
+                 log::error!("couldn't hand {name} to the page: {e}");
+             }
+         }));
+@@ -155,9 +162,10 @@ impl Bridge {
+         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
+     }
+ 
+-    fn post_save(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+-        let name = file_name(Some(path), "document");
+-        self.save_target.post(SaveMessage::new(&name, bytes)).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
++    fn post_save(&self, save: SaveMessage<'_>) -> Result<(), String> {
++        let name = file_name(Some(save.name), "document");
++        let save = SaveMessage { name: &name, ..save };
++        self.save_target.post(save).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
+         self.saved.borrow_mut().push(name);
+         Ok(())
+     }
+@@ -186,7 +194,7 @@ impl SaveTarget {
+         let set = |key, value: JsValue| js_sys::Reflect::set(&payload, &JsValue::from_str(key), &value);
+         set("name", save.name.into())?;
+         set("bytes", buffer.clone().into())?;
+-        set("saveAs", JsValue::FALSE)?;
++        set("saveAs", JsValue::from_bool(save.save_as))?;
+         set("export", JsValue::from_bool(save.export))?;
+         match self {
+             Self::Parent { parent, origin } => {
+diff --git a/apps/gridcraft-web/src/host_save.rs b/apps/gridcraft-web/src/host_save.rs
+index d8f14c7..cc19f55 100644
+--- a/apps/gridcraft-web/src/host_save.rs
++++ b/apps/gridcraft-web/src/host_save.rs
+@@ -9,12 +9,19 @@ pub struct SaveMessage<'a> {
+     pub name: &'a str,
+     pub bytes: &'a [u8],
+     pub export: bool,
++    /// File › Save As: the page keeps a new file and the workbook becomes it.
++    pub save_as: bool,
+ }
+ 
+ impl<'a> SaveMessage<'a> {
+     pub fn new(name: &'a str, bytes: &'a [u8]) -> Self {
+         // All other outputs are exports, not necessarily PDFs.
+-        Self { name, bytes, export: !is_workbook(name) }
++        Self { name, bytes, export: !is_workbook(name), save_as: false }
++    }
++
++    /// File › Save As's workbook.
++    pub fn save_as(name: &'a str, bytes: &'a [u8]) -> Self {
++        Self { save_as: is_workbook(name), ..Self::new(name, bytes) }
+     }
+ }
+ 
+@@ -53,6 +60,15 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn save_as_is_flagged_and_a_plain_save_is_not() {
++        assert!(SaveMessage::save_as("finance.xlsx", &[]).save_as);
++        assert!(!SaveMessage::save_as("finance.xlsx", &[]).export);
++        assert!(!SaveMessage::new("finance.xlsx", &[]).save_as);
++        // A copy in another format is an export, never the workbook's new file.
++        assert!(!SaveMessage::save_as("finance.pdf", &[]).save_as);
++    }
++
+     #[test]
+     fn other_outputs_are_exports_not_workbook_saves() {
+         for name in ["finance.csv", "finance.bin", "finance", "finance.xlsx.pdf", "finance.xlsx.bak"] {
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 1887b06..251d2d8 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -134,7 +134,8 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
+     let path = match str_param(p, "path").map(str::to_string).or_else(|| s.active().and_then(|d| d.path.clone())) {
+         Some(p) => p,
+         None => {
+-            s.ui_requests.push(crate::UiRequest::Dialog("saveAs".into(), json!({})));
++            // `fromSave`: a Save asking where to (a workbook without a file), not File › Save As.
++            s.ui_requests.push(crate::UiRequest::Dialog("saveAs".into(), json!({"fromSave": true})));
+             return ok();
+         }
+     };
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 68694b0..a40955c 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -471,7 +471,12 @@ impl SheetApp {
+                     && let Some(b) = r.get("base64").and_then(Json::as_str).and_then(gridcraft_engine::io::base64_decode)
+                 {
+                     let name = r.get("name").and_then(Json::as_str).unwrap_or("Book.xlsx").to_string();
+-                    dl(&name, &b);
++                    // A Save of a workbook without a file (one the page sent) is still a Save.
++                    let from_save = params.get("fromSave").and_then(Json::as_bool) == Some(true);
++                    match &self.services.host_save_as {
++                        Some(save_as) if !from_save => save_as(&name, &b),
++                        _ => dl(&name, &b),
++                    }
+                 }
+             }
+             // File › Options (`file.options`) and the File tab itself open the Backstage view.
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 20eccca..42763c7 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -717,7 +717,14 @@ fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcom
+     ui.add_space(14.0);
+     // Desktop: the system Save dialog. Web: the file downloads.
+     let web = app.services.pick_save.is_none() && app.services.download.is_some();
+-    let label = if web { format!("{} (.{fmt})", lang.tr("Download")) } else { lang.tr("Browse…").to_string() };
++    // A host page that keeps the files asks for the new file's name and place itself.
++    let label = if app.services.host_save_as.is_some() && fmt == "xlsx" {
++        lang.tr("Save As…").to_string()
++    } else if web {
++        format!("{} (.{fmt})", lang.tr("Download"))
++    } else {
++        lang.tr("Browse…").to_string()
++    };
+     if square_button(ui, Icon::OpenFolder, &label).clicked() && app.commit_edit(0, 0, false, false) {
+         if fmt == "xlsx" {
+             let before = app.session.active().map(|d| (d.path.clone(), d.is_dirty()));
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index 20b8da8..137af42 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -37,6 +37,10 @@ pub struct Services {
+     pub paste_image: Option<Box<dyn FnMut() -> Option<image::RgbaImage>>>,
+     /// Web: deliver a file to the user (name, bytes).
+     pub download: Option<Download>,
++    /// A host page that keeps the files (EASI): File › Save As's workbook (name, bytes), which
++    /// the page stores as a new file instead of replacing the one it opened. `None` sends it
++    /// through `download`, as before.
++    pub host_save_as: Option<Download>,
+     /// Web: start an asynchronous file pick; the bytes arrive later in `inbox`.
+     pub open_async: Option<Box<dyn Fn()>>,
+     /// Files delivered asynchronously (name, bytes), opened on the next frame.
+diff --git a/crates/ui-egui/tests/it/file_menu.rs b/crates/ui-egui/tests/it/file_menu.rs
+index d17f943..8a580a1 100644
+--- a/crates/ui-egui/tests/it/file_menu.rs
++++ b/crates/ui-egui/tests/it/file_menu.rs
+@@ -132,6 +132,30 @@ fn escape_leaves_file_fields_before_closing_the_view() {
+     }
+ }
+ 
++/// EASI Sheets: in a host page that keeps the files, File › Save As hands the workbook to the
++/// page as a Save As (the page asks for the new file's name), never as a plain save, which would
++/// replace the file it opened. Save still goes the plain way.
++#[test]
++fn save_as_in_a_host_page_goes_to_the_page_as_save_as() {
++    type Got = Arc<Mutex<Vec<(&'static str, String)>>>;
++    let got: Got = Arc::default();
++    let (plain, save_as) = (got.clone(), got.clone());
++    let mut h = harness(Services {
++        download: Some(Box::new(move |name, _| plain.lock().unwrap().push(("save", name.to_string())))),
++        host_save_as: Some(Box::new(move |name, _| save_as.lock().unwrap().push(("saveAs", name.to_string())))),
++        ..Default::default()
++    });
++    // Save of a workbook the page sent (it has no file of its own) is a plain save.
++    h.state_mut().run("file.save", serde_json::json!({})).unwrap();
++    h.run_steps(3);
++    choose(&mut h, "Save As");
++    assert!(h.query_by_label("Download (.xlsx)").is_none(), "nothing downloads in a host page");
++    click(&mut h, "Save As…");
++    let got = got.lock().unwrap().clone();
++    assert_eq!(got.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["save", "saveAs"], "{got:?}");
++    assert!(got[1].1.ends_with(".xlsx"), "{got:?}");
++}
++
+ #[test]
+ fn save_actions_include_the_cell_draft_and_close_keeps_the_unsaved_prompt() {
+     let downloads = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
