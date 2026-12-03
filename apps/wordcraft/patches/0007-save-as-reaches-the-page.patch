@@ -1,0 +1,46 @@
+diff --git a/crates/ui-egui/src/app/host_name.rs b/crates/ui-egui/src/app/host_name.rs
+index 8787d37..05638c8 100644
+--- a/crates/ui-egui/src/app/host_name.rs
++++ b/crates/ui-egui/src/app/host_name.rs
+@@ -98,6 +98,24 @@ mod tests {
+         assert_eq!(a.session.path, None);
+     }
+ 
++    /// File › Save As › Browse… reaches the page as a Save As, even under the file's own name
++    /// (the browser has no Save window to change it in), so the page asks for a new name rather
++    /// than replace the file it opened.
++    #[test]
++    fn save_as_reaches_the_page_as_save_as() {
++        let (mut a, saves) = hosted();
++        a.services.pick_save = Some(Box::new(|name: &str| Some(name.to_string())));
++        a.execute("file.save", json!({})).unwrap();
++        assert!(a.take_host_name("Scope of work.docx"));
++        a.run("text.insert", json!({"text": "more "})).unwrap();
++        a.save_as_dialog();
++        assert_eq!(saves.borrow().last().cloned(), Some(("Scope of work.docx".to_string(), true)));
++        // A plain Save is still a save of that file.
++        a.run("text.insert", json!({"text": "again "})).unwrap();
++        a.execute("file.save", json!({})).unwrap();
++        assert_eq!(saves.borrow().last().cloned(), Some(("Scope of work.docx".to_string(), false)));
++    }
++
+     /// The page names the file (EASI's Save dialog and EASI Drive's Rename): Word's own
+     /// Rename is off, so the two never disagree, and only the page's `name` renames it.
+     #[test]
+diff --git a/crates/ui-egui/src/file_dialogs.rs b/crates/ui-egui/src/file_dialogs.rs
+index 0b63fa5..3d0310b 100644
+--- a/crates/ui-egui/src/file_dialogs.rs
++++ b/crates/ui-egui/src/file_dialogs.rs
+@@ -357,7 +357,11 @@ impl WordApp {
+                 // otherwise dropped: a failed write (no permission, disk full, a bad path) left the
+                 // Save As page sitting there with nothing to say why, since its own render loop
+                 // skips the status bar while Backstage is open. `fail_save_as` reaches both.
+-                let result = picked.map(|path| self.run("file.save", json!({"path": path})));
++                // A host page that keeps the files is told this is a Save As, even under the
++                // name it already has: it asks for the new file's name and place itself, and a
++                // Save would replace the file it opened.
++                let id = if self.services.host_save.is_some() { "file.saveAs" } else { "file.save" };
++                let result = picked.map(|path| self.run(id, json!({"path": path})));
+                 let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
+                 if saved {
+                     self.ui.backstage = false;

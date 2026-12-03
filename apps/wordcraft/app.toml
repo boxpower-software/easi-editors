@@ -6,7 +6,7 @@ tag = "v0.19.1"
 [easi]
 name = "EASI Word"
 slug = "easi-word"
-build = 1
+build = 2
 
 [brand]
 keep = [
