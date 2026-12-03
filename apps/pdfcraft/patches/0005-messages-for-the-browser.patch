@@ -25,10 +25,10 @@ index f1ccd7ea7..fb081b98c 100644
          assert_eq!(ok(&mut a, "comment_list", json!({"doc": doc}))["comments"].as_array().map(Vec::len), Some(0));
          return;
 diff --git a/crates/edit/src/added/layout.rs b/crates/edit/src/added/layout.rs
-index b4a805a20..b6316bbde 100644
+index a0a80279c..8c9814a71 100644
 --- a/crates/edit/src/added/layout.rs
 +++ b/crates/edit/src/added/layout.rs
-@@ -324,9 +324,7 @@ pub(crate) fn shaped_width(t: &AddedText, s: &str, rtl: bool) -> f64 {
+@@ -351,9 +351,7 @@ pub(crate) fn shaped_width(t: &AddedText, s: &str, rtl: bool) -> f64 {
  
  pub(super) fn arabic_error(e: GlyphError, text: &str) -> EditError {
      EditError::Invalid(match e {
@@ -39,7 +39,7 @@ index b4a805a20..b6316bbde 100644
          GlyphError::Missing => format!("the Arabic font can't show \"{text}\""),
          GlyphError::TooComplex => format!("the Arabic font's glyphs for \"{text}\" are too complex"),
      })
-@@ -334,9 +332,7 @@ pub(super) fn arabic_error(e: GlyphError, text: &str) -> EditError {
+@@ -361,9 +359,7 @@ pub(super) fn arabic_error(e: GlyphError, text: &str) -> EditError {
  
  pub(super) fn hebrew_error(e: GlyphError, text: &str) -> EditError {
      EditError::Invalid(match e {
@@ -51,7 +51,7 @@ index b4a805a20..b6316bbde 100644
          GlyphError::TooComplex => format!("the Hebrew font's glyphs for \"{text}\" are too complex"),
      })
 diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
-index b89648176..9ba281df9 100644
+index 2a228b9e2..5b6bff3eb 100644
 --- a/crates/edit/src/tests.rs
 +++ b/crates/edit/src/tests.rs
 @@ -1730,7 +1730,7 @@ fn added_arabic_text_is_shaped_in_display_order_and_stays_searchable() {
@@ -90,7 +90,7 @@ index b89648176..9ba281df9 100644
      }
      assert_eq!(page_content_bytes(&doc, 0), before);
      let latin = text::replace_line(&mut doc, 0, 0, "Hello").unwrap();
-@@ -7969,7 +7969,7 @@ fn hebrew_letters_the_page_font_lacks_use_the_hebrew_face() {
+@@ -7987,7 +7987,7 @@ fn hebrew_letters_the_page_font_lacks_use_the_hebrew_face() {
      let line = text::replace_line(&mut doc, 0, 0, typed);
      if pdfcraft_fonts::document_hebrew_font(false).is_none() {
          let Err(EditError::Invalid(msg)) = line else { panic!("expected a clear error, got {line:?}") };
@@ -99,7 +99,7 @@ index b89648176..9ba281df9 100644
          assert_eq!(page_content_bytes(&doc, 0), before);
          eprintln!("built without a craft-fonts Hebrew face: the Type 3 path is checked with CRAFT_FONTS_DIR");
          return;
-@@ -8044,7 +8044,7 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
+@@ -8062,7 +8062,7 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
      if pdfcraft_fonts::document_thai_font().is_none() {
          let mut doc = fixture();
          for err in [add_header_footer(&mut doc, &[0], &footer, false, &cx()).unwrap_err(), add_watermark(&mut doc, &[0], &wm, false).unwrap_err()] {
@@ -108,7 +108,7 @@ index b89648176..9ba281df9 100644
          }
          assert!(!doc.is_modified(), "nothing is written when the font is missing");
          assert_eq!((footer.first_undrawable(), wm.first_undrawable()), (Some('ห'), Some('ล')));
-@@ -8131,7 +8131,7 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
+@@ -8149,7 +8149,7 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
      } else {
          // #403's own refusal says what's missing; the Add-text editor still keeps the draft.
          let err = add_content(&mut doc, 0, &Content::Text(arabic("مرحبا Hello"))).unwrap_err().to_string();
@@ -117,7 +117,7 @@ index b89648176..9ba281df9 100644
          assert_eq!(first_undrawable(&arabic("مرحبا Hello")), Some('م'));
          // An existing item may still take Arabic (#403 keeps it movable), but nothing else that
          // the standard font would write as `?`.
-@@ -8618,7 +8618,7 @@ fn added_thai_text_wraps_clusters_and_survives_reopen() {
+@@ -8669,7 +8669,7 @@ fn added_thai_text_wraps_clusters_and_survives_reopen() {
          assert_eq!(first_undrawable(&t), Some('ส'));
          let before = list_added(&doc);
          let err = add_content(&mut doc, 0, &Content::Text(t)).unwrap_err().to_string();
