@@ -1,0 +1,45 @@
+diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
+index b67bf38..20bb20c 100644
+--- a/apps/deckcraft-web/src/host.rs
++++ b/apps/deckcraft-web/src/host.rs
+@@ -22,8 +22,9 @@
+ //!     outline, a file sent without a name, a repaired copy of a damaged file, a file the user
+ //!     picked or dropped) is a new file: `true`, as for Save As, named `<title>.pptx`, which
+ //!     the page can open again.
+-//!   - Save As (File › Save As as .pptx or .deckcraft, Ctrl+Shift+S): `true`. The presentation is
+-//!     now that file; the next Save sends its name with `false`.
++//!   - Save As (File › Save As, Ctrl+Shift+S): `true`, always a .pptx (EASI Slides reopens
++//!     PowerPoint only). The presentation is now that file; the next Save sends its name with
++//!     `false`.
+ //!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
+ //!     and Print: `false`. They are copies; the presentation's file stays the same.
+ //! - `deckcraft:name` (from the parent, EASI's own message, not `craft-web-host`'s): `{ name }`, the
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 1514451..c2f3382 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -470,7 +470,9 @@ impl SlideApp {
+                 }
+             }
+         } else if self.services.host_save.is_some() {
+-            let _ = self.save_to_host(Some(ext));
++            // EASI Slides: the page reopens PowerPoint only, so a Save As there is a .pptx,
++            // whatever format the desktop would suggest.
++            let _ = self.save_to_host(Some("pptx"));
+         } else if let Some(dl) = self.services.download.as_mut()
+             && let Some(d) = self.session.active()
+         {
+diff --git a/crates/ui-egui/src/host_save_tests.rs b/crates/ui-egui/src/host_save_tests.rs
+index 921344c..1e09442 100644
+--- a/crates/ui-egui/src/host_save_tests.rs
++++ b/crates/ui-egui/src/host_save_tests.rs
+@@ -73,7 +73,8 @@ fn host_saves_go_back_to_the_opened_file() {
+     assert!(!app.session.active().unwrap().is_dirty());
+     edit(&mut app);
+     app.save();
+-    let names = [("Lecture 3.pptx", false), ("Lecture 3.deckcraft", true), ("Lecture 3.deckcraft", false)];
++    // Save As in the page is a .pptx (EASI Slides reopens PowerPoint only), never .deckcraft.
++    let names = [("Lecture 3.pptx", false), ("Lecture 3.pptx", true), ("Lecture 3.pptx", false)];
+     assert_eq!(calls(&got), names.map(|(n, s)| (n.to_string(), s)));
+     // The first save is a .pptx that reopens with the edit in it.
+     let first = got.borrow()[0].2.clone();
