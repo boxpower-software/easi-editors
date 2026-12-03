@@ -6,7 +6,7 @@ tag = "v0.21.0"
 [easi]
 name = "EASI CAD"
 slug = "easi-cad"
-build = 1          # <upstream version>-easi.<build>; bump for each release of ours
+build = 2          # <upstream version>-easi.<build>; bump for each release of ours
 
 [brand]
 # Upstream's name stays only where it is data: written into drawings and read back.

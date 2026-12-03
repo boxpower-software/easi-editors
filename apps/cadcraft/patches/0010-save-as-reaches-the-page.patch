@@ -1,0 +1,119 @@
+diff --git a/apps/cadcraft-web/src/host.rs b/apps/cadcraft-web/src/host.rs
+index 8981914..5b96129 100644
+--- a/apps/cadcraft-web/src/host.rs
++++ b/apps/cadcraft-web/src/host.rs
+@@ -13,8 +13,10 @@
+ //!   File › Open or dropped on the window; an oversized drawing is refused before it is copied.
+ //! - `cadcraft:save` (to the host): `{ name, saveAs, bytes }` for every file CADCraft would
+ //!   otherwise download (SAVE, SAVEAS, exports): it replaces the engine's delivery hook. The host
+-//!   stores the file and reports failures itself. CADCraft doesn't tell the host which saves
+-//!   make a file the document, so `saveAs` is always `false`.
++//!   stores the file and reports failures itself. EASI CAD: `saveAs` is `true` for SAVEAS's
++//!   file (File › Save As; the host asks for the new file's name and keeps it beside the one it
++//!   opened) and `false` for SAVE and exports
++//!   ([`cadcraft_engine::cmd::file::delivering_save_as`]).
+ //! - `cadcraft:dirty` whenever unsaved changes appear or go away, `cadcraft:failed` when the app
+ //!   couldn't start.
+ //! - EASI CAD: `cadcraft:name` (from a `?host=parent` page): `{ name }`, the active drawing's file
+@@ -129,7 +131,7 @@ impl Bridge {
+     }
+ 
+     fn post_save(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+-        self.host.post_save(name, bytes, None, false)
++        self.host.post_save(name, bytes, None, cadcraft_engine::cmd::file::delivering_save_as())
+     }
+ }
+ 
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 9a21f03..6ec944e 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -229,6 +229,37 @@ pub fn deliver() -> Option<DeliverHook> {
+     DELIVER.get().copied()
+ }
+ 
++thread_local! {
++    /// Whether the file being delivered is SAVEAS's: set for the length of the save.
++    static SAVING_AS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// Set by [`as_plain_save`]: the SAVEAS that runs in it is a Save.
++    static PLAIN_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Run `f`, whose SAVEAS is the user's Save (QSAVE of a drawing opened from bytes, which has a
++/// name but no path yet): its delivery is not a Save As.
++pub fn as_plain_save<T>(f: impl FnOnce() -> T) -> T {
++    let before = PLAIN_SAVE.with(|c| c.replace(true));
++    let out = f();
++    PLAIN_SAVE.with(|c| c.set(before));
++    out
++}
++
++/// Whether the delivery in progress is SAVEAS's (a new file the drawing becomes), not SAVE's or
++/// an export's. A host page that keeps the files (EASI CAD) asks for a Save As's name and keeps
++/// it beside the file it opened, where a Save replaces that file.
++pub fn delivering_save_as() -> bool {
++    SAVING_AS.with(std::cell::Cell::get)
++}
++
++/// Run `f` with [`delivering_save_as`] answering `save_as`, then put it back.
++fn delivering<T>(save_as: bool, f: impl FnOnce() -> T) -> T {
++    let before = SAVING_AS.with(|c| c.replace(save_as));
++    let out = f();
++    SAVING_AS.with(|c| c.set(before));
++    out
++}
++
+ /// How a drawing file is written: its version (`None`: the drawing's own, `$ACADVER`), binary
+ /// instead of ASCII DXF, and Windows fonts for Linux ones ([`cadcraft_doc::Drawing::portable_fonts`]).
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -595,7 +626,8 @@ fn save_as(s: &mut Session, cmd: &str, path: &str, opts: &SaveAs) -> Result<(usi
+         return Err(bad(cmd, "A block reference is being edited in place: finish with REFCLOSE (Save or Discard) before saving."));
+     }
+     let (bytes, notes) = write_bytes(s, cmd, path, opts)?;
+-    let n = commit_save(s, path, &bytes, store)?;
++    let save_as = cmd == "saveas" && !PLAIN_SAVE.with(std::cell::Cell::get);
++    let n = delivering(save_as, || commit_save(s, path, &bytes, store))?;
+     if is_drawing_file(path) {
+         let st = s.state_mut()?;
+         st.binary_dxf = opts.binary;
+@@ -1270,6 +1302,24 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+ mod tests {
+     use serde_json::json;
+ 
++    /// EASI CAD: the host's delivery hook can tell SAVEAS's file from SAVE's, and the answer
++    /// goes back once the save is over (an export after it is not a Save As).
++    #[test]
++    fn a_delivery_says_whether_it_is_save_as_only_while_it_runs() {
++        assert!(!super::delivering_save_as());
++        assert!(super::delivering(true, super::delivering_save_as));
++        assert!(!super::delivering(false, super::delivering_save_as));
++        assert!(!super::delivering_save_as(), "put back after the save");
++    }
++
++    /// The user's Save of a drawing opened from bytes runs SAVEAS (it has no path yet), but it
++    /// is a Save: the host replaces the file it opened.
++    #[test]
++    fn a_plain_save_through_saveas_is_not_save_as() {
++        assert!(super::as_plain_save(|| super::PLAIN_SAVE.with(std::cell::Cell::get)));
++        assert!(!super::PLAIN_SAVE.with(std::cell::Cell::get), "put back");
++    }
++
+     use crate::Session;
+     use crate::temp_dir::TempDir;
+ 
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 2f89f3c..5d1e5ae 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -402,7 +402,10 @@ fn user_qsave(app: &mut CadApp) -> Option<Result<Value, String>> {
+         // does; Save As still suggests the default format (#2199).
+         if let Some(name) = opened_drawing_name(app) {
+             return app.pick_then(Pick::Save(name), |app, p| {
+-                app.session.execute("saveas", &saveas_params(&app.ui, &app.session, &p)).map_err(|e| e.to_string())
++                // A Save, though it runs SAVEAS: a host page replaces the file it opened.
++                cadcraft_engine::cmd::file::as_plain_save(|| {
++                    app.session.execute("saveas", &saveas_params(&app.ui, &app.session, &p)).map_err(|e| e.to_string())
++                })
+             });
+         }
+         return run_ui_command(app, "ui.saveas", &Value::Null);
