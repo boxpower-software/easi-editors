@@ -1,5 +1,5 @@
 diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
-index b3612808d..41bdb0b37 100644
+index b3612808d..45c30c974 100644
 --- a/crates/ui-egui/src/dialogs/about.rs
 +++ b/crates/ui-egui/src/dialogs/about.rs
 @@ -1,31 +1,90 @@
@@ -103,7 +103,7 @@ index b3612808d..41bdb0b37 100644
          };
          self.open_url(&url);
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index 8e88867b5..31c87ad4b 100644
+index 8a35f51cd..25f84f797 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
 @@ -90,6 +90,7 @@ pub use workflows::ocr_verify::{OcrVerify, Phase};

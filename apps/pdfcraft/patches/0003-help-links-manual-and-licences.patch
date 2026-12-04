@@ -1,8 +1,8 @@
 diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
-index d6e5e4ca2..d805ee051 100644
+index f41cbdcdd..2b6736a17 100644
 --- a/crates/engine/src/commands.rs
 +++ b/crates/engine/src/commands.rs
-@@ -450,10 +450,10 @@ pub const COMMANDS: &[CommandSpec] = &[
+@@ -465,10 +465,10 @@ pub const COMMANDS: &[CommandSpec] = &[
      c("prepress.hairlines", "Fix hairlines…", None, None, Modification, "minus"),
      c("page.properties", "Page properties…", PAGES, None, Modification, "info"),
      c("help.shortcuts", "Keyboard shortcuts", HELP, None, Nothing, "circle-help"),
@@ -64,10 +64,10 @@ index 7a97abd0c..61473467d 100644
                                  if clicked(&Button::new(label.to_string()).variant(variant).icon(IconId::new(link.icon)).show(ui)) {
                                      asked.borrow_mut().push(Asked::Link(link.command));
 diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
-index 835bbc37a..7a357475a 100644
+index 45b2f02e2..f2d3dbd31 100644
 --- a/crates/ui-egui/src/menus.rs
 +++ b/crates/ui-egui/src/menus.rs
-@@ -216,8 +216,19 @@ const SIGN: &[&str] = &[
+@@ -218,8 +218,19 @@ const SIGN: &[&str] = &[
      "sign.panel",
  ];
  const WINDOW: &[&str] = &["view.next_tab", "view.previous_tab"];

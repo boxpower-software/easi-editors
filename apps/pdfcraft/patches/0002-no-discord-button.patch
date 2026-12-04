@@ -46,10 +46,10 @@ index 8d821fdb3..c73db02d3 100644
 +    assert!(h.query_by_label("Discord").is_none());
 +}
 diff --git a/crates/ui-egui/tests/it/ui.rs b/crates/ui-egui/tests/it/ui.rs
-index d2f2fd88d..753c46a51 100644
+index 080ae178a..f7dced009 100644
 --- a/crates/ui-egui/tests/it/ui.rs
 +++ b/crates/ui-egui/tests/it/ui.rs
-@@ -718,7 +718,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
+@@ -938,7 +938,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
          }
      });
      let open = h.get_by_label("Open…").rect();
@@ -58,7 +58,7 @@ index d2f2fd88d..753c46a51 100644
      assert!(open.right() <= discord.left(), "Open {open:?} must not run under Discord {discord:?}");
      let mut previous_right = f32::MIN;
      for i in 0..5 {
-@@ -733,7 +733,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
+@@ -953,7 +953,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
          h.state_mut().open_bytes(&ctx_h, &name(i), None, FIXTURE.to_vec()).unwrap();
      }
      h.run_steps(6);
@@ -67,7 +67,7 @@ index d2f2fd88d..753c46a51 100644
      assert!(open.right() <= discord.left(), "Open {open:?} stays left of Discord {discord:?} with seven tabs");
      for i in 0..13 {
          let ctx_h = h.ctx.clone();
-@@ -741,7 +741,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
+@@ -961,7 +961,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
      }
      h.run_steps(4);
      let open = h.get_by_label("Open…").rect();

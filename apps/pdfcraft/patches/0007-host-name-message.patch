@@ -1,17 +1,17 @@
 diff --git a/apps/pdfcraft-web/src/main.rs b/apps/pdfcraft-web/src/main.rs
-index aae8848d5..f2e036902 100644
+index a1fe76c62..6f5c79f5f 100644
 --- a/apps/pdfcraft-web/src/main.rs
 +++ b/apps/pdfcraft-web/src/main.rs
-@@ -78,6 +78,7 @@ fn main() {
-                             app.comment_prefs.author = author.chars().take(200).collect();
+@@ -84,6 +84,7 @@ fn main() {
                          }
                          bridge.listen(opens.clone());
+                         app.host_save = Some(bridge.save_fn());
 +                        bridge.listen_for_names(app.host_names.clone(), cc.egui_ctx.clone());
                          app.host_dirty = Some(bridge.dirty_fn());
                          bridge.post_ready();
                      } else if query_param("host").as_deref() == Some("parent") {
-@@ -171,6 +172,11 @@ fn app_canvas() -> Option<web_sys::HtmlCanvasElement> {
- ///   browser file service. The host stores the file (and reports its own errors).
+@@ -177,6 +178,11 @@ fn app_canvas() -> Option<web_sys::HtmlCanvasElement> {
+ ///   connected bridge. The host stores the file and reports its own errors.
  /// - `pdfcraft:dirty` whenever unsaved work appears or goes away, `pdfcraft:failed` when the app
  ///   couldn't start.
 +/// - `pdfcraft:name` (from the parent, EASI's own message, not `craft-web-host`'s): `{ name }`, the
@@ -22,8 +22,8 @@ index aae8848d5..f2e036902 100644
  #[cfg(target_arch = "wasm32")]
  mod host {
      use std::rc::Rc;
-@@ -220,6 +226,38 @@ mod host {
-             });
+@@ -231,6 +237,38 @@ mod host {
+             Box::new(move |name, bytes, save_as| host.post_save(name, bytes, None, save_as))
          }
  
 +        /// Hear `pdfcraft:name` from the same-origin parent (`?host=parent` only) and queue it for
@@ -81,18 +81,18 @@ index a8770bc00..de06b8c99 100644
      /// so the next save appends only newer edits. Undo history is kept.
      pub fn mark_saved(&mut self, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> Result<(), EditError> {
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
-index 2a0832625..e3dc6e83b 100644
+index d5ff9dfec..b6bbc5228 100644
 --- a/crates/ui-egui/src/app.rs
 +++ b/crates/ui-egui/src/app.rs
-@@ -405,6 +405,7 @@ impl PdfCraftApp {
-             unlock_prompt: None,
-             screen_mode: Default::default(),
+@@ -421,6 +421,7 @@ impl PdfCraftApp {
+             screen_mode_before_full_screen: Default::default(),
+             host_save: None,
              host_dirty: None,
 +            host_names: Default::default(),
              os_events: None,
              close_guard: None,
              close_guard_dialog: None,
-@@ -786,6 +787,10 @@ impl PdfCraftApp {
+@@ -817,6 +818,10 @@ impl PdfCraftApp {
          self.process_picks(ctx);
          // PLAN: assumed PdfCraftApp::open_intake(&mut self, &egui::Context), which opens what the intake holds (pdf-shell-w13).
          self.open_intake(ctx);
@@ -104,33 +104,10 @@ index 2a0832625..e3dc6e83b 100644
          if let Some((_, id)) = self.active_ids() {
              let out = self.session.take_js_output(id);
 diff --git a/crates/ui-egui/src/editing/save.rs b/crates/ui-egui/src/editing/save.rs
-index 28ca005e0..7b39eb3b0 100644
+index ccf5d4073..b03a76e59 100644
 --- a/crates/ui-egui/src/editing/save.rs
 +++ b/crates/ui-egui/src/editing/save.rs
-@@ -246,6 +246,22 @@ impl PdfCraftApp {
-             return false;
-         };
-         let file_name = if name.to_ascii_lowercase().ends_with(".pdf") { name } else { format!("{name}.pdf") };
-+        // EASI PDF: a page that hosts the app (`?host=parent`) takes the save under the document's
-+        // name, as `pdfcraft:save`; the browser's picker would write to the user's disk instead.
-+        if let Some(sent) = craft::web_host::files::page_save(&file_name, &bytes, target != SaveTarget::InPlace) {
-+            let saved = match sent {
-+                Ok(()) => self.finish_save(ctx, id, bytes, None),
-+                Err(e) => {
-+                    self.notify_fmt("Couldn't save {name}: {e}", &[("name", &file_name), ("e", &e)]);
-+                    false
-+                }
-+            };
-+            let then = if saved { pending.after.take() } else { pending.failed.take() };
-+            if let Some(then) = then {
-+                then(self, ctx);
-+            }
-+            return saved;
-+        }
-         let mut request = PickRequest::save("document").file_name(file_name).suggested_extension("pdf");
-         request.filters = vec![FileFilter::new("PDF", &["pdf"])];
-         let ticket = self.host.files().save(request, bytes.to_vec());
-@@ -295,6 +311,23 @@ impl PdfCraftApp {
+@@ -318,6 +318,23 @@ impl PdfCraftApp {
          }
      }
  
@@ -155,10 +132,10 @@ index 28ca005e0..7b39eb3b0 100644
      /// frame's input: both are taken once from where they wait, so a second pass in a frame finds
      /// nothing the first took, and no answer is applied twice.
 diff --git a/crates/ui-egui/src/editing/tests.rs b/crates/ui-egui/src/editing/tests.rs
-index 8c156ede1..05723d486 100644
+index 97446c245..db8872069 100644
 --- a/crates/ui-egui/src/editing/tests.rs
 +++ b/crates/ui-egui/src/editing/tests.rs
-@@ -267,3 +267,62 @@ fn recolouring_print_ink_text_in_its_box_drops_the_ink_without_an_empty_step() {
+@@ -342,3 +342,62 @@ fn recolouring_print_ink_text_in_its_box_drops_the_ink_without_an_empty_step() {
      let finished = finish(&mut app);
      assert!(finished.is_none(), "an empty Undo step: {finished:?}");
  }
@@ -222,32 +199,32 @@ index 8c156ede1..05723d486 100644
 +    assert_eq!(files.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Untitled.pdf"));
 +}
 diff --git a/crates/ui-egui/src/hooks.rs b/crates/ui-egui/src/hooks.rs
-index e1ecfff37..905485b91 100644
+index 4b80f087e..67f573f15 100644
 --- a/crates/ui-egui/src/hooks.rs
 +++ b/crates/ui-egui/src/hooks.rs
-@@ -1,3 +1,7 @@
- /// Told every frame whether any tab has unsaved work, or an OCR review is not yet accepted or
- /// rejected, so a host page can warn before leaving.
- pub type HostDirtyFn = Box<dyn FnMut(bool)>;
+@@ -4,3 +4,7 @@ pub type HostDirtyFn = Box<dyn FnMut(bool)>;
+ 
+ /// Delivers a saved document to an embedding web page: name, bytes, and whether Save As was requested.
+ pub type HostSaveFn = Box<dyn Fn(&str, &[u8], bool) -> Result<(), String>>;
 +
 +/// New file names for the active document from the page embedding PdfCraft (web,
 +/// `pdfcraft:name`), applied on the next frame ([`crate::PdfCraftApp::rename_from_host`]).
 +pub type NameInbox = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index 31c87ad4b..479838cb4 100644
+index 25f84f797..5e19c3db2 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
 @@ -123,7 +123,7 @@ use dialogs::rename_ui;
  use dialogs::standards_ui;
  use dialogs::word_count_ui;
  pub use home::folders_ui;
--pub use hooks::HostDirtyFn;
-+pub use hooks::{HostDirtyFn, NameInbox};
+-pub use hooks::{HostDirtyFn, HostSaveFn};
++pub use hooks::{HostDirtyFn, HostSaveFn, NameInbox};
  use menus::tab_context;
  use panels::all_tools_ui;
  use panels::comments_panel;
-@@ -523,6 +523,8 @@ pub struct PdfCraftApp {
-     pub screen_mode: craft::ui::shell::ScreenMode,
+@@ -545,6 +545,8 @@ pub struct PdfCraftApp {
+     pub host_save: Option<HostSaveFn>,
      /// Reports unsaved work, or an open OCR review, to the embedding page (web, see [`HostDirtyFn`]).
      pub host_dirty: Option<HostDirtyFn>,
 +    /// File names the embedding page gave the active document (web, see [`NameInbox`]).
