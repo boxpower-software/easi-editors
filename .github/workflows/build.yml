@@ -35,8 +35,8 @@ jobs:
             exit 0
           fi
           files=$(git diff --name-only "$BASE" HEAD 2>/dev/null || echo tools/)
-          # A change to the shared tool, assets or workflows rebuilds every app.
-          if echo "$files" | grep -qE '^(tools|assets|\.github)/'; then
+          # A change to the shared tool, shared crates, assets or workflows rebuilds every app.
+          if echo "$files" | grep -qE '^(tools|shared|assets|\.github)/'; then
             echo "apps=$all" >> "$GITHUB_OUTPUT"; exit 0
           fi
           apps=$(echo "$files" | sed -nE 's#^apps/([a-z]+)/.*#\1#p' | sort -u | jq -R . | jq -sc .)

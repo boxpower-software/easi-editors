@@ -1,0 +1,123 @@
+<!doctype html>
+<!--
+  EASI: a stand-in for EASI's editor page, for trying live editing (EASW-647) locally.
+
+  It frames one editor (?host=parent), opens a small sample file in it, connects to the
+  collaboration service's editors hub and relays between the two exactly as EASI's page must:
+
+    hub event  (joined, memberJoined, memberLeft, presence, ops, saved)
+         →  frame  { type: "<app>:collab", event, data }
+    frame { type: "<app>:collab-presence", state }  →  hub.UpdatePresence(state)
+    every 30 s  →  hub.Heartbeat()
+
+  Query: ?app=cadcraft&hub=http://localhost:5051/editorshub&item=101&user=1&name=Ada
+  With a local collab service started without COLLAB_TOKEN_SECRET the hub takes the file and the
+  person from the query string; against a real one, pass &token=<editor-session token> instead.
+  See README.md in this folder.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EASI editors: live editing harness</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 6px 10px; background: #1f2937; color: #e5e7eb; display: flex; gap: 16px; }
+  #log { max-height: 90px; overflow: auto; margin: 0; padding: 4px 10px; background: #111827; color: #9ca3af; font: 11px ui-monospace, monospace; }
+  iframe { flex: 1; border: 0; width: 100%; }
+</style>
+<script src="signalr.min.js"></script>
+</head>
+<body>
+<header><strong>Live editing harness</strong><span id="who"></span><span id="status">starting…</span></header>
+<pre id="log"></pre>
+<iframe id="editor" title="editor"></iframe>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const app = q.get("app") || "cadcraft";
+const hubUrl = q.get("hub") || "http://localhost:5051/editorshub";
+const item = q.get("item") || "101";
+const user = q.get("user") || String(Math.floor(Math.random() * 1000));
+const name = q.get("name") || `Person ${user}`;
+const token = q.get("token");
+
+const frame = document.getElementById("editor");
+const log = (line) => {
+  const el = document.getElementById("log");
+  el.textContent += `${new Date().toISOString().slice(11, 23)} ${line}\n`;
+  el.scrollTop = el.scrollHeight;
+};
+const status = (text) => (document.getElementById("status").textContent = text);
+document.getElementById("who").textContent = `${app} · file ${item} · ${name}`;
+
+// A small drawing to open: two lines and a circle in model space (DXF R12).
+const SAMPLES = {
+  cadcraft: {
+    name: "harness.dxf",
+    text: [
+      "0", "SECTION", "2", "ENTITIES",
+      "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "100", "21", "0", "31", "0",
+      "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "0", "21", "60", "31", "0",
+      "0", "CIRCLE", "8", "0", "10", "50", "20", "30", "30", "0", "40", "20",
+      "0", "ENDSEC", "0", "EOF", "",
+    ].join("\n"),
+  },
+};
+
+const post = (message, transfer = []) => frame.contentWindow.postMessage(message, location.origin, transfer);
+
+let hub = null;
+async function connectHub() {
+  const url = token ? hubUrl : `${hubUrl}?drive_item_id=${encodeURIComponent(item)}&user_id=${encodeURIComponent(user)}&name=${encodeURIComponent(name)}`;
+  hub = new signalR.HubConnectionBuilder()
+    .withUrl(url, { accessTokenFactory: token ? () => token : undefined, skipNegotiation: true, transport: signalR.HttpTransportType.WebSockets })
+    .withAutomaticReconnect()
+    .build();
+  for (const event of ["joined", "memberJoined", "memberLeft", "presence", "ops", "saved"]) {
+    hub.on(event, (data) => {
+      if (event !== "presence") log(`hub → ${event} ${JSON.stringify(data).slice(0, 160)}`);
+      post({ type: `${app}:collab`, event, data });
+    });
+  }
+  hub.onreconnecting(() => status("reconnecting…"));
+  hub.onreconnected(() => status("live"));
+  hub.onclose(() => status("closed"));
+  await hub.start();
+  status("live");
+  setInterval(() => hub.state === "Connected" && hub.invoke("Heartbeat").catch((e) => log(`heartbeat: ${e}`)), 30000);
+}
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.source !== frame.contentWindow) return;
+  const data = event.data || {};
+  switch (data.type) {
+    case `${app}:ready`: {
+      log(`frame → ready ${data.appVersion || ""}`);
+      post({ type: `${app}:host`, version: "1" });
+      const sample = SAMPLES[app];
+      if (sample) {
+        const bytes = new TextEncoder().encode(sample.text).buffer;
+        post({ type: `${app}:open`, name: sample.name, bytes }, [bytes]);
+      }
+      // The file first, then the room: the editor takes the document on screen as the shared one.
+      setTimeout(() => connectHub().catch((e) => { status("hub failed"); log(`hub: ${e}`); }), 500);
+      break;
+    }
+    case `${app}:collab-presence`:
+      if (hub && hub.state === "Connected" && typeof data.state === "string") {
+        hub.invoke("UpdatePresence", data.state).catch((e) => log(`presence: ${e}`));
+      }
+      break;
+    case `${app}:dirty`:
+    case `${app}:save`:
+    case `${app}:failed`:
+      log(`frame → ${data.type.split(":")[1]}${data.error ? " " + data.error : ""}`);
+      break;
+  }
+});
+
+frame.src = `../editors/${app}/index.html?host=parent`;
+</script>
+</body>
+</html>
