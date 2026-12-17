@@ -6,7 +6,8 @@
 //! as `{ type: "<app>:collab", event, data }`, and passes on what the editor posts as
 //! `{ type: "<app>:collab-presence", state }`. The events and their fields are the hub's own
 //! (easi-document-services `docs/editors-hub.md`): `joined`, `memberJoined`, `memberLeft` and
-//! `presence` are read here. Edits (`ops`, `saved`) are each editor's business and are not read here.
+//! `presence` are read here, and the edits' order ([`Edit`], [`Live::submit`]); what an edit says
+//! is each editor's own business.
 //!
 //! An app calls three things:
 //! - [`connect`] once, when its web shell starts, after its own host bridge;
@@ -22,6 +23,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+mod edits;
+pub use edits::{Edit, Request};
+
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -33,6 +37,15 @@ pub use web::connect;
 /// Non-wasm builds (tests, desktop) have no host page: nothing to connect.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(_app: &'static str, _ctx: &egui::Context) {}
+
+/// A message for the host page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Out {
+    /// `<app>:collab-presence { state }`.
+    Presence(String),
+    /// `<app>:collab-submit`, `-since` or `-applied`.
+    Edits(Request),
+}
 
 /// The most presence messages sent per second.
 const PRESENCE_PER_SECOND: f64 = 20.0;
@@ -119,8 +132,9 @@ pub struct Live {
     sent: Option<(String, f64)>,
     /// Presence to send once the throttle allows.
     pending: Option<String>,
-    /// Messages for the host, taken by the bridge.
+    /// Presence states for the host, taken by the bridge.
     outbox: Vec<String>,
+    edits: edits::Edits,
 }
 
 impl Live {
@@ -160,6 +174,11 @@ impl Live {
                 self.doc = None;
                 // A reconnect is a new connection: what was sent before reached nobody now here.
                 self.sent = None;
+                // The host names where the opened file stands (`from`); without it, the room's
+                // latest edit.
+                let head = data.get("seq").and_then(Value::as_u64).unwrap_or_default();
+                let from = data.get("from").and_then(Value::as_u64).unwrap_or(head);
+                self.edits.joined(from.min(head), head);
             }
             "memberJoined" => {
                 if let Some(member) = Member::from_json(data) {
@@ -181,7 +200,54 @@ impl Live {
                     self.presence.insert(id.to_owned(), Presence::parse(state));
                 }
             }
-            _ => {}
+            _ => {
+                let me = self.me.clone();
+                self.edits.apply(event, data, me.as_deref());
+            }
+        }
+    }
+
+    /// This connection's id in the room, once joined.
+    pub fn me(&self) -> Option<&str> {
+        self.me.as_deref()
+    }
+
+    /// The session's document, once one is bound ([`Live::is_session_doc`]).
+    pub fn session_doc(&self) -> Option<u64> {
+        self.doc.filter(|_| self.is_live())
+    }
+
+    /// Every edit through this number is applied; `None` outside a session.
+    pub fn applied(&self) -> Option<u64> {
+        self.edits.applied().filter(|_| self.is_live())
+    }
+
+    /// Sends one of this editor's edits to the room, returning its id ([`Edit::Mine`] names it
+    /// when the room has numbered it). `None` outside a session: nothing is sent.
+    pub fn submit(&mut self, payload: String) -> Option<u64> {
+        self.is_live().then(|| self.edits.submit(payload))
+    }
+
+    /// The edits ready to apply, in the room's order.
+    pub fn take_edits(&mut self) -> Vec<Edit> {
+        self.edits.take()
+    }
+
+    /// Whether this editor has edits the room hasn't numbered yet.
+    pub fn has_unnumbered(&self) -> bool {
+        self.edits.has_unnumbered()
+    }
+
+    /// The room no longer holds the edits this editor missed: the host opens the file again.
+    pub fn needs_reload(&self) -> bool {
+        self.edits.needs_reload()
+    }
+
+    /// Asks the room for edits a gap in the numbers is missing, once it has stayed open a while.
+    /// `now` in seconds; call once a frame.
+    pub fn tick(&mut self, now: f64) {
+        if self.is_live() {
+            self.edits.tick(now);
         }
     }
 
@@ -220,9 +286,11 @@ impl Live {
         false
     }
 
-    /// Presence states to post to the host, oldest first.
-    pub fn take_outbox(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.outbox)
+    /// Messages to post to the host, oldest first (presence first).
+    pub fn take_outbox(&mut self) -> Vec<Out> {
+        let mut out: Vec<Out> = std::mem::take(&mut self.outbox).into_iter().map(Out::Presence).collect();
+        out.extend(self.edits.take_requests().into_iter().map(Out::Edits));
+        out
     }
 }
 
@@ -244,6 +312,13 @@ pub fn with<R>(f: impl FnOnce(&mut Live) -> R) -> R {
 pub fn pump() {
     #[cfg(target_arch = "wasm32")]
     web::pump();
+}
+
+/// Posts what waits for the host (presence, edits). [`Canvas::show`] calls it; an app that
+/// submits edits elsewhere calls it after.
+pub fn post() {
+    #[cfg(target_arch = "wasm32")]
+    web::post_outbox();
 }
 
 /// The others' cursors and avatars over a document's canvas.
@@ -284,8 +359,7 @@ impl Canvas<'_> {
             }
             show_avatars(ui, self.rect, live);
         });
-        #[cfg(target_arch = "wasm32")]
-        web::post_outbox();
+        post();
     }
 }
 

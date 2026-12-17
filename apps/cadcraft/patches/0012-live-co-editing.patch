@@ -1,0 +1,752 @@
+diff --git a/apps/cadcraft-web/src/main.rs b/apps/cadcraft-web/src/main.rs
+index c7f64e6..8c8266f 100644
+--- a/apps/cadcraft-web/src/main.rs
++++ b/apps/cadcraft-web/src/main.rs
+@@ -51,6 +51,8 @@ mod web {
+             }
+             // EASI: what the editors hub sent through the host page (EASW-647).
+             easi_collab::pump();
++            // Shares this person's changes to the shared drawing and applies the others'.
++            cadcraft_ui_egui::live_edit::sync(&mut self.0.session, ctx.input(|i| i.time));
+             self.0.system_animations = self.3.as_ref().map(|reduced| !reduced.matches());
+             self.0.logic(ctx);
+             let drawing = self.0.session.state().ok();
+diff --git a/crates/doc/src/collab.rs b/crates/doc/src/collab.rs
+new file mode 100644
+index 0000000..cc446d8
+--- /dev/null
++++ b/crates/doc/src/collab.rs
+@@ -0,0 +1,456 @@
++//! EASI live editing (EASW-647): a drawing's changes as edits, and the others' edits applied.
++//!
++//! An edit ([`Patch`]) says what an object now is, or that it is gone. The objects are model and
++//! paper space entities (by handle), the layers, linetypes, text, dimension and table styles and
++//! the layouts (by name), and the block definitions (by name, each with its entities). The room
++//! numbers the edits, and every editor applies them in that order; per object, the latest edit
++//! wins. An editor skips the others' edits to objects its own edits not yet numbered changed
++//! ([`Key`]): those come later in the order.
++//!
++//! Not shared: the header (its variables are each person's: current layer, snap…), and the
++//! drawing's other lists (views, UCSs, groups, layer states…). Draw order: a changed entity keeps
++//! its place, a new one goes on top.
++
++use std::collections::HashSet;
++use std::sync::Arc;
++
++use serde::{Deserialize, Serialize};
++
++use crate::{Block, DimStyle, Drawing, Entity, EntityStore, Handle, Layer, Layout, Linetype, Named, NamedList, Space, TableStyle, TextStyle};
++
++/// The largest edit sent at once: the room takes 256 KiB, and a bigger change goes as several.
++pub const MAX_EDIT_BYTES: usize = 200 * 1024;
++
++/// An object an edit changes.
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub enum Key {
++    Entity(Handle),
++    /// A table entry: the table's name and the entry's name in lower case (names match without
++    /// case).
++    Entry(&'static str, String),
++    Block(String),
++}
++
++/// One edit: objects as they now are, and objects gone.
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Patch {
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub entries: Vec<Entry>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub blocks: Vec<BlockDef>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub put: Vec<Placed>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub del: Vec<Handle>,
++}
++
++/// An entity as it now is, and the space it is in.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct Placed {
++    pub space: Space,
++    pub entity: Entity,
++}
++
++/// A table entry as it now is (`value`), or gone (`None`).
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "table", rename_all = "camelCase")]
++pub enum Entry {
++    Layer { name: String, value: Option<Layer> },
++    Linetype { name: String, value: Option<Linetype> },
++    TextStyle { name: String, value: Option<TextStyle> },
++    DimStyle { name: String, value: Option<DimStyle> },
++    TableStyle { name: String, value: Option<TableStyle> },
++    /// A layout's settings, without its entities (those travel as [`Placed`]).
++    Layout { name: String, value: Option<Layout> },
++}
++
++/// A block definition as it now is, with its entities, or gone (`block: None`).
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct BlockDef {
++    pub name: String,
++    pub block: Option<Block>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub entities: Vec<Entity>,
++}
++
++impl Entry {
++    fn key(&self) -> Key {
++        let (table, name) = match self {
++            Entry::Layer { name, .. } => ("layer", name),
++            Entry::Linetype { name, .. } => ("linetype", name),
++            Entry::TextStyle { name, .. } => ("textStyle", name),
++            Entry::DimStyle { name, .. } => ("dimStyle", name),
++            Entry::TableStyle { name, .. } => ("tableStyle", name),
++            Entry::Layout { name, .. } => ("layout", name),
++        };
++        Key::Entry(table, name.to_lowercase())
++    }
++}
++
++impl Patch {
++    pub fn is_empty(&self) -> bool {
++        self.entries.is_empty() && self.blocks.is_empty() && self.put.is_empty() && self.del.is_empty()
++    }
++
++    /// The objects this edit changes.
++    pub fn keys(&self) -> HashSet<Key> {
++        let mut keys: HashSet<Key> = self.entries.iter().map(Entry::key).collect();
++        keys.extend(self.blocks.iter().map(|b| Key::Block(b.name.clone())));
++        keys.extend(self.put.iter().map(|p| Key::Entity(p.entity.handle)));
++        keys.extend(self.del.iter().map(|h| Key::Entity(*h)));
++        keys
++    }
++
++    /// What changed from `old` to `new`.
++    pub fn diff(old: &Drawing, new: &Drawing) -> Patch {
++        let mut patch = Patch::default();
++        table(&mut patch, &old.layers, &new.layers, |name, value| Entry::Layer { name, value });
++        table(&mut patch, &old.linetypes, &new.linetypes, |name, value| Entry::Linetype { name, value });
++        table(&mut patch, &old.text_styles, &new.text_styles, |name, value| Entry::TextStyle { name, value });
++        table(&mut patch, &old.dim_styles, &new.dim_styles, |name, value| Entry::DimStyle { name, value });
++        table(&mut patch, &old.table_styles, &new.table_styles, |name, value| Entry::TableStyle { name, value });
++        // A layout's settings, compared without its entities (comparing those is the spaces' job).
++        for layout in new.layouts.iter() {
++            let before = old.layouts.by_name(&layout.name);
++            if before.is_none_or(|b| !same_settings(b, layout)) {
++                patch.entries.push(Entry::Layout { name: layout.name.clone(), value: Some(settings(layout)) });
++            }
++        }
++        for layout in old.layouts.iter().filter(|l| new.layouts.by_name(&l.name).is_none()) {
++            patch.entries.push(Entry::Layout { name: layout.name.clone(), value: None });
++        }
++
++        for (name, block) in new.blocks.iter() {
++            if old.blocks.get(name).is_none_or(|b| !Arc::ptr_eq(b, block) && **b != **block) {
++                patch.blocks.push(BlockDef {
++                    name: name.clone(),
++                    block: Some((**block).clone()),
++                    entities: block.entities.iter().map(|e| (**e).clone()).collect(),
++                });
++            }
++        }
++        for name in old.blocks.keys().filter(|n| !new.blocks.contains_key(*n)) {
++            patch.blocks.push(BlockDef { name: name.clone(), block: None, entities: Vec::new() });
++        }
++
++        let empty = EntityStore::new();
++        let spaces = std::iter::once(Space::Model).chain(new.layouts.iter().map(|l| Space::Paper(l.name.clone())));
++        let mut gone = Vec::new();
++        for space in spaces {
++            let now = new.space(&space).unwrap_or(&empty);
++            let before = old.space(&space).unwrap_or(&empty);
++            let (changed, removed) = now.changes_since(before);
++            patch.put.extend(changed.into_iter().map(|e| Placed { space: space.clone(), entity: (**e).clone() }));
++            gone.extend(removed);
++        }
++        for layout in old.layouts.iter().filter(|l| new.layouts.by_name(&l.name).is_none()) {
++            gone.extend(layout.entities.iter().map(|e| e.handle));
++        }
++        // An entity moved to another space is put there, not gone.
++        let put: HashSet<Handle> = patch.put.iter().map(|p| p.entity.handle).collect();
++        let mut seen = HashSet::new();
++        patch.del = gone.into_iter().filter(|h| !put.contains(h) && seen.insert(*h)).collect();
++        patch
++    }
++
++    /// Applies the edit to `doc`, leaving the objects `skip` names as they are.
++    pub fn apply(&self, doc: &mut Drawing, skip: &dyn Fn(&Key) -> bool) {
++        for entry in self.entries.iter().filter(|e| !skip(&e.key())) {
++            match entry {
++                Entry::Layer { name, value } => set_entry(&mut doc.layers, name, value.clone()),
++                Entry::Linetype { name, value } => set_entry(&mut doc.linetypes, name, value.clone()),
++                Entry::TextStyle { name, value } => set_entry(&mut doc.text_styles, name, value.clone()),
++                Entry::DimStyle { name, value } => set_entry(&mut doc.dim_styles, name, value.clone()),
++                Entry::TableStyle { name, value } => set_entry(&mut doc.table_styles, name, value.clone()),
++                Entry::Layout { name, value } => {
++                    let value = value.clone().map(|mut layout| {
++                        // The layout keeps the entities it has here.
++                        layout.entities = doc.layouts.by_name_mut(name).map(|l| std::mem::take(&mut l.entities)).unwrap_or_default();
++                        layout
++                    });
++                    set_entry(&mut doc.layouts, name, value);
++                }
++            }
++        }
++        for def in self.blocks.iter().filter(|b| !skip(&Key::Block(b.name.clone()))) {
++            match &def.block {
++                Some(block) => {
++                    let mut block = block.clone();
++                    block.entities = EntityStore::new();
++                    for e in &def.entities {
++                        block.entities.push(e.clone());
++                    }
++                    doc.blocks.insert(def.name.clone(), Arc::new(block));
++                }
++                None => {
++                    doc.blocks.remove(&def.name);
++                }
++            }
++        }
++        for placed in self.put.iter().filter(|p| !skip(&Key::Entity(p.entity.handle))) {
++            let h = placed.entity.handle;
++            // Not into a layout that isn't here (its own edit was left out): nowhere to go.
++            if doc.space(&placed.space).is_none() {
++                continue;
++            }
++            if doc.space_of(h).is_some_and(|s| s != placed.space) {
++                remove_everywhere(doc, h);
++            }
++            if let Some(store) = doc.space_mut(&placed.space) {
++                store.push(placed.entity.clone());
++            }
++        }
++        for h in self.del.iter().filter(|h| !skip(&Key::Entity(**h))) {
++            remove_everywhere(doc, *h);
++        }
++    }
++
++    /// The edit as one or more payloads of at most about [`MAX_EDIT_BYTES`] each, every one an
++    /// edit of its own (an object bigger than that goes alone). Each comes with the objects it
++    /// changes.
++    pub fn encode(&self) -> Vec<(String, HashSet<Key>)> {
++        let mut parts = vec![Patch::default()];
++        let mut size = 0;
++        for e in &self.entries {
++            room(&mut parts, &mut size, bytes(e)).entries.push(e.clone());
++        }
++        for b in &self.blocks {
++            room(&mut parts, &mut size, bytes(b)).blocks.push(b.clone());
++        }
++        for p in &self.put {
++            room(&mut parts, &mut size, bytes(p)).put.push(p.clone());
++        }
++        for h in &self.del {
++            room(&mut parts, &mut size, 24).del.push(*h);
++        }
++        parts.into_iter().filter(|p| !p.is_empty()).filter_map(|p| Some((serde_json::to_string(&p).ok()?, p.keys()))).collect()
++    }
++
++    pub fn decode(payload: &str) -> Option<Patch> {
++        serde_json::from_str(payload).ok()
++    }
++}
++
++fn bytes<T: Serialize>(value: &T) -> usize {
++    serde_json::to_vec(value).map_or(0, |v| v.len())
++}
++
++/// The part with room for `n` more bytes: the last one, or a new one when it is full.
++fn room<'a>(parts: &'a mut Vec<Patch>, size: &mut usize, n: usize) -> &'a mut Patch {
++    if *size + n > MAX_EDIT_BYTES && parts.last().is_some_and(|p| !p.is_empty()) {
++        parts.push(Patch::default());
++        *size = 0;
++    }
++    *size += n;
++    if parts.is_empty() {
++        parts.push(Patch::default());
++    }
++    let last = parts.len() - 1;
++    &mut parts[last]
++}
++
++fn table<T: Named + Clone + PartialEq>(patch: &mut Patch, old: &NamedList<T>, new: &NamedList<T>, entry: impl Fn(String, Option<T>) -> Entry) {
++    for item in new.iter() {
++        if old.by_name(item.name()) != Some(item) {
++            patch.entries.push(entry(item.name().to_owned(), Some(item.clone())));
++        }
++    }
++    for item in old.iter().filter(|i| new.by_name(i.name()).is_none()) {
++        patch.entries.push(entry(item.name().to_owned(), None));
++    }
++}
++
++fn set_entry<T: Named>(list: &mut NamedList<T>, name: &str, value: Option<T>) {
++    match (list.position_by_name(name), value) {
++        (Some(i), Some(v)) => {
++            if let Some(slot) = list.get_mut(i) {
++                *slot = v;
++            }
++        }
++        (None, Some(v)) => list.push(v),
++        (Some(i), None) => {
++            list.remove(i);
++        }
++        (None, None) => {}
++    }
++}
++
++/// A layout's settings: the layout without its entities.
++fn settings(layout: &Layout) -> Layout {
++    let mut copy = Layout { entities: EntityStore::new(), ..layout.clone() };
++    copy.ucs_previous.clear();
++    copy
++}
++
++fn same_settings(a: &Layout, b: &Layout) -> bool {
++    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
++}
++
++fn remove_everywhere(doc: &mut Drawing, h: Handle) {
++    if doc.model.remove(h).is_some() {
++        return;
++    }
++    for layout in doc.layouts.iter_mut() {
++        if layout.entities.remove(h).is_some() {
++            return;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Common, EntityKind, Line};
++    use cadcraft_geom::Vec3;
++
++    fn line(x: f64) -> EntityKind {
++        EntityKind::Line(Line { a: Vec3::new(x, 0.0, 0.0), b: Vec3::new(x, 10.0, 0.0) })
++    }
++
++    fn base() -> (Drawing, Handle, Handle) {
++        let mut d = Drawing::new_imperial();
++        let a = d.add(&Space::Model, Common::default(), line(0.0)).unwrap_or_default();
++        let b = d.add(&Space::Model, Common::default(), line(1.0)).unwrap_or_default();
++        (d, a, b)
++    }
++
++    fn moved(d: &mut Drawing, h: Handle, x: f64) {
++        d.model.modify(h, |e| e.kind = line(x));
++    }
++
++    fn x_of(d: &Drawing, h: Handle) -> Option<f64> {
++        match &d.entity(h)?.kind {
++            EntityKind::Line(l) => Some(l.a.x),
++            _ => None,
++        }
++    }
++
++    /// Through the wire and back.
++    fn wire(p: &Patch) -> Patch {
++        let parts = p.encode();
++        assert_eq!(parts.len(), 1);
++        Patch::decode(&parts[0].0).unwrap_or_default()
++    }
++
++    #[test]
++    fn an_unchanged_drawing_is_no_edit() {
++        let (d, _, _) = base();
++        assert!(Patch::diff(&d, &d.clone()).is_empty());
++    }
++
++    #[test]
++    fn added_changed_and_erased_entities_reach_the_other_drawing() {
++        let (old, a, b) = base();
++        let mut new = old.clone();
++        moved(&mut new, a, 5.0);
++        new.model.remove(b);
++        let c = new.add(&Space::Model, Common::default(), line(9.0)).unwrap_or_default();
++        let patch = wire(&Patch::diff(&old, &new));
++        assert_eq!(patch.put.len(), 2, "the changed one and the new one, nothing else");
++        assert_eq!(patch.del, [b]);
++        let mut other = old.clone();
++        patch.apply(&mut other, &|_| false);
++        assert_eq!(other.model, new.model);
++        assert_eq!(x_of(&other, c), Some(9.0));
++    }
++
++    #[test]
++    fn a_copy_of_the_same_entity_is_no_change() {
++        let (old, a, _) = base();
++        let mut new = old.clone();
++        let same = (**new.model.get(a).unwrap_or(&Arc::new(Entity::new(a, line(0.0))))).clone();
++        new.model.replace(same);
++        assert!(Patch::diff(&old, &new).is_empty(), "undo putting back an equal copy sends nothing");
++    }
++
++    #[test]
++    fn layers_and_blocks_travel_by_name() {
++        let (old, _, _) = base();
++        let mut new = old.clone();
++        new.layers.push(Layer::new("Walls"));
++        let mut block = Block::new("DOOR");
++        block.entities.push(Entity::new(Handle(0x9000), line(2.0)));
++        new.blocks.insert("DOOR".into(), Arc::new(block));
++        let patch = wire(&Patch::diff(&old, &new));
++        assert!(patch.keys().contains(&Key::Entry("layer", "walls".into())));
++        let mut other = old.clone();
++        patch.apply(&mut other, &|_| false);
++        assert!(other.layer("Walls").is_some());
++        assert_eq!(other.blocks.get("DOOR").map(|b| b.entities.len()), Some(1));
++
++        let mut later = new.clone();
++        later.layers.retain(|l| l.name != "Walls");
++        later.blocks.remove("DOOR");
++        wire(&Patch::diff(&new, &later)).apply(&mut other, &|_| false);
++        assert!(other.layer("Walls").is_none());
++        assert!(other.blocks.get("DOOR").is_none());
++    }
++
++    #[test]
++    fn a_new_layout_comes_with_its_entities() {
++        let (old, _, _) = base();
++        let mut new = old.clone();
++        new.layouts.push(Layout::new("Sheet 2", 9));
++        let space = Space::Paper("Sheet 2".into());
++        let h = new.add(&space, Common::default(), line(3.0)).unwrap_or_default();
++        let mut other = old.clone();
++        wire(&Patch::diff(&old, &new)).apply(&mut other, &|_| false);
++        assert_eq!(other.space_of(h), Some(space));
++    }
++
++    #[test]
++    fn skipped_objects_are_left_as_they_are() {
++        let (old, a, b) = base();
++        let mut new = old.clone();
++        moved(&mut new, a, 5.0);
++        moved(&mut new, b, 6.0);
++        let mut other = old.clone();
++        Patch::diff(&old, &new).apply(&mut other, &|k| *k == Key::Entity(a));
++        assert_eq!((x_of(&other, a), x_of(&other, b)), (Some(0.0), Some(6.0)));
++    }
++
++    #[test]
++    fn a_big_change_goes_as_several_edits() {
++        let (old, _, _) = base();
++        let mut new = old.clone();
++        for i in 0..4000 {
++            new.add(&Space::Model, Common::default(), line(f64::from(i))).unwrap_or_default();
++        }
++        let parts = Patch::diff(&old, &new).encode();
++        assert!(parts.len() > 1);
++        assert!(parts.iter().all(|(json, _)| json.len() <= MAX_EDIT_BYTES + 1024));
++        let mut other = old.clone();
++        for (json, _) in &parts {
++            Patch::decode(json).unwrap_or_default().apply(&mut other, &|_| false);
++        }
++        assert_eq!(other.model, new.model);
++    }
++
++    /// Two people edit the same entity at once. Each applies the other's edit except where their
++    /// own not-yet-numbered edit touched the same entity; once both are numbered, both drawings
++    /// hold the later one.
++    #[test]
++    fn two_people_end_up_with_the_same_drawing() {
++        let (start, a, b) = base();
++        let (mut ada, mut bo) = (start.clone(), start.clone());
++
++        let before = ada.clone();
++        moved(&mut ada, a, 5.0);
++        let ada_edit = Patch::diff(&before, &ada);
++        let before = bo.clone();
++        moved(&mut bo, a, 7.0);
++        moved(&mut bo, b, 8.0);
++        let bo_edit = Patch::diff(&before, &bo);
++
++        // The room numbers Ada's first (1), then Bo's (2).
++        // Bo gets Ada's while his own waits for its number: his own wins on `a`.
++        let bo_pending = bo_edit.keys();
++        ada_edit.apply(&mut bo, &|k| bo_pending.contains(k));
++        // Ada gets Bo's after hers was numbered: it applies in full.
++        bo_edit.apply(&mut ada, &|_| false);
++
++        assert_eq!(ada.model, bo.model);
++        assert_eq!((x_of(&ada, a), x_of(&ada, b)), (Some(7.0), Some(8.0)));
++    }
++}
+diff --git a/crates/doc/src/lib.rs b/crates/doc/src/lib.rs
+index de16616..ec0169b 100644
+--- a/crates/doc/src/lib.rs
++++ b/crates/doc/src/lib.rs
+@@ -7,6 +7,8 @@
+ #![forbid(unsafe_code)]
+ 
+ mod array;
++/// EASI: live editing (EASW-647).
++pub mod collab;
+ mod constraint;
+ mod entity;
+ mod extents;
+diff --git a/crates/doc/src/store.rs b/crates/doc/src/store.rs
+index 1b26a05..bb64919 100644
+--- a/crates/doc/src/store.rs
++++ b/crates/doc/src/store.rs
+@@ -175,6 +175,31 @@ impl EntityStore {
+             None => false,
+         }
+     }
++    /// EASI (EASW-647): the entities of `self` that `old` doesn't hold as they are (added or
++    /// changed), in draw order, and the handles of `old` that `self` no longer holds. A chunk both
++    /// stores share is passed over whole: an edit copies only the chunks it touches. An entity
++    /// that is another copy of the same value (undo putting back a step that someone else's edit
++    /// was applied to) is not a change.
++    pub fn changes_since(&self, old: &EntityStore) -> (Vec<&Arc<Entity>>, Vec<Handle>) {
++        let old_chunks: std::collections::HashSet<*const Chunk> = old.chunks.iter().map(Arc::as_ptr).collect();
++        let new_chunks: std::collections::HashSet<*const Chunk> = self.chunks.iter().map(Arc::as_ptr).collect();
++        let changed = self
++            .chunks
++            .iter()
++            .filter(|c| !old_chunks.contains(&Arc::as_ptr(c)))
++            .flat_map(|c| c.items.iter())
++            .filter(|e| !old.get(e.handle).is_some_and(|o| Arc::ptr_eq(o, e) || **o == ***e))
++            .collect();
++        let gone = old
++            .chunks
++            .iter()
++            .filter(|c| !new_chunks.contains(&Arc::as_ptr(c)))
++            .flat_map(|c| c.items.iter())
++            .filter(|e| !self.contains(e.handle))
++            .map(|e| e.handle)
++            .collect();
++        (changed, gone)
++    }
+     pub fn bring_to_front(&mut self, h: Handle) -> bool {
+         match self.remove(h) {
+             Some(e) => {
+diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
+index 5c67ad8..b08ff50 100644
+--- a/crates/engine/src/doc_state.rs
++++ b/crates/engine/src/doc_state.rs
+@@ -90,6 +90,41 @@ impl DocState {
+     pub fn is_dirty(&self) -> bool {
+         !Arc::ptr_eq(self.drawing(), &self.saved) || self.block_unsaved()
+     }
++    /// EASI live editing (EASW-647): applies another person's edit to the drawing and to every
++    /// undo and redo step, so undo takes back only this person's own changes. What `skip` names is
++    /// left as it is: this person's own edits to it come later in the room's order.
++    pub fn apply_live(&mut self, patch: &cadcraft_doc::collab::Patch, skip: &dyn Fn(&cadcraft_doc::collab::Key) -> bool) {
++        let before = self.doc.clone();
++        patch.apply(Arc::make_mut(&mut self.doc), skip);
++        for snap in self.undo.iter_mut().chain(self.redo.iter_mut()) {
++            patch.apply(Arc::make_mut(&mut snap.doc), skip);
++        }
++        let doc = self.doc.clone();
++        self.selection.retain(|h| doc.entity(*h).is_some());
++        self.previous_selection.retain(|h| doc.entity(*h).is_some());
++        self.follow_layout(&before);
++        self.revision += 1;
++    }
++
++    /// EASI live editing (EASW-647): new handles from `band` up, in the drawing and in every undo
++    /// and redo step, so people drawing at once never give out the same handle. An unchanged
++    /// drawing stays unchanged.
++    pub fn live_band(&mut self, band: u64) {
++        if self.doc.handseed >= band {
++            return;
++        }
++        let clean = Arc::ptr_eq(&self.doc, &self.saved);
++        Arc::make_mut(&mut self.doc).handseed = band;
++        if clean {
++            self.saved = self.doc.clone();
++        }
++        for snap in self.undo.iter_mut().chain(self.redo.iter_mut()) {
++            if snap.doc.handseed < band {
++                Arc::make_mut(&mut snap.doc).handseed = band;
++            }
++        }
++    }
++
+     /// Show the drawing an undo or redo step holds, with nothing selected; returns the drawing as
+     /// it was, as the step back.
+     pub(crate) fn swap_in(&mut self, snap: Snapshot) -> Snapshot {
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 3f74746..3c481c7 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -22,6 +22,8 @@ pub mod animation;
+ pub mod attentry;
+ pub mod autosave;
+ pub mod bedit;
++/// EASI: live editing (EASW-647).
++pub mod live_edit;
+ pub mod canvas;
+ pub mod capture;
+ pub mod chrome;
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+new file mode 100644
+index 0000000..b1b86d2
+--- /dev/null
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -0,0 +1,163 @@
++//! EASI live editing (EASW-647): the shared drawing and the room's edits.
++//!
++//! Once a frame, before the logic pass:
++//! - what changed in the shared drawing since it was last shared goes to the room as this person's
++//!   edits ([`Patch::diff`]);
++//! - the others' edits, in the room's order, are applied to it and to its undo steps
++//!   ([`cadcraft_engine::DocState::apply_live`]), except to objects this person's own edits not
++//!   yet numbered changed: those come later in the order, so they win.
++//!
++//! Nothing is shared or applied while a command runs, or in the Block Editor or a reference edit:
++//! the others' edits wait, and this person's go when the command ends. New handles come from a
++//! band of this person's own ([`cadcraft_engine::DocState::live_band`]).
++
++use std::cell::RefCell;
++use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
++
++use cadcraft_doc::Drawing;
++use cadcraft_doc::collab::{Key, Patch};
++use cadcraft_engine::Session;
++use easi_collab::Edit;
++
++#[derive(Default)]
++struct Shared {
++    /// The shared drawing's uid and the drawing as last shared.
++    shadow: Option<(u64, Arc<Drawing>)>,
++    /// The objects each of this person's unnumbered edits changes, by edit id.
++    pending: HashMap<u64, HashSet<Key>>,
++}
++
++thread_local! {
++    static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
++}
++
++/// Where this person's new handles start: one of about a million bands of 2^36 handles, picked by
++/// their connection. Far below the reserved band ([`cadcraft_doc::HANDLE_LIMIT`]).
++fn band(connection: &str) -> u64 {
++    let hash = connection.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
++    ((hash % 0xF_FFFF) + 1) << 36
++}
++
++/// Shares this person's changes and applies the others'. `now` in seconds.
++pub fn sync(session: &mut Session, now: f64) {
++    SHARED.with(|shared| {
++        let shared = &mut *shared.borrow_mut();
++        easi_collab::with(|live| {
++            if !live.is_live() {
++                *shared = Shared::default();
++                return;
++            }
++            live.tick(now);
++            let active = session.state().ok().map(|st| st.uid);
++            let Some(uid) = live.session_doc().or_else(|| active.filter(|uid| live.is_session_doc(*uid))) else { return };
++            let busy = session.running.is_some() || session.suspended.is_some();
++            let Some(st) = session.docs.iter_mut().find(|d| d.uid == uid) else { return };
++            if busy || st.block_edit.is_some() || st.doc.refedit.is_some() {
++                return;
++            }
++            if shared.shadow.as_ref().is_none_or(|(u, _)| *u != uid) {
++                if let Some(me) = live.me() {
++                    st.live_band(band(me));
++                }
++                *shared = Shared { shadow: Some((uid, st.doc.clone())), pending: HashMap::new() };
++            }
++            let Some((_, shadow)) = shared.shadow.as_mut() else { return };
++
++            if !Arc::ptr_eq(shadow, &st.doc) {
++                for (payload, keys) in Patch::diff(shadow, &st.doc).encode() {
++                    if let Some(id) = live.submit(payload) {
++                        shared.pending.insert(id, keys);
++                    }
++                }
++                *shadow = st.doc.clone();
++            }
++
++            let mut applied = false;
++            for edit in live.take_edits() {
++                match edit {
++                    Edit::Mine { id, .. } => {
++                        shared.pending.remove(&id);
++                    }
++                    Edit::Dropped { id } => {
++                        log::warn!("live editing: the room refused edit {id}; the others don't have it");
++                        shared.pending.remove(&id);
++                    }
++                    Edit::Theirs { seq, payload } => match Patch::decode(&payload) {
++                        Some(patch) => {
++                            let pending = &shared.pending;
++                            st.apply_live(&patch, &|key| pending.values().any(|keys| keys.contains(key)));
++                            applied = true;
++                        }
++                        None => log::warn!("live editing: edit {seq} is not a drawing edit; left out"),
++                    },
++                }
++            }
++            if applied {
++                *shadow = st.doc.clone();
++            }
++        });
++    });
++    easi_collab::post();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{band, sync};
++    use cadcraft_engine::Session;
++    use easi_collab::{Out, Request};
++    use serde_json::json;
++
++    fn submitted() -> Vec<String> {
++        easi_collab::with(|live| live.take_outbox())
++            .into_iter()
++            .filter_map(|o| match o {
++                Out::Edits(Request::Submit { payload, .. }) => Some(payload),
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[test]
++    fn a_finished_command_is_shared_and_the_others_edits_applied() {
++        let mut s = Session::new();
++        easi_collab::with(|live| {
++            live.apply("joined", &json!({ "connectionId": "me", "members": [{ "connectionId": "me" }, { "connectionId": "you" }], "seq": 0 }))
++        });
++        sync(&mut s, 0.0);
++        assert!(submitted().is_empty(), "joining shares nothing");
++
++        s.cmdline("CIRCLE").unwrap_or_default();
++        s.cmdline("5,5").unwrap_or_default();
++        sync(&mut s, 0.1);
++        assert!(submitted().is_empty(), "nothing while the command runs");
++        s.cmdline("2").unwrap_or_default();
++        assert!(s.running.is_none());
++        sync(&mut s, 0.2);
++        let sent = submitted();
++        assert_eq!(sent.len(), 1, "the circle, as one edit");
++        assert!(sent[0].contains("\"circle\""), "{}", sent[0]);
++
++        // Someone else's line arrives as the room's edit 1 (this person's circle is still waiting
++        // for its number).
++        let mut theirs = s.doc().unwrap().clone();
++        let before = theirs.clone();
++        theirs
++            .add(&cadcraft_doc::Space::Model, cadcraft_doc::Common::default(), cadcraft_doc::EntityKind::Line(cadcraft_doc::Line { a: Default::default(), b: cadcraft_geom::Vec3::new(1.0, 1.0, 0.0) }))
++            .unwrap_or_default();
++        let (payload, _) = cadcraft_doc::collab::Patch::diff(&before, &theirs).encode().remove(0);
++        easi_collab::with(|live| live.apply("ops", &json!({ "seq": 1, "connectionId": "you", "payload": payload })));
++        sync(&mut s, 0.3);
++        let kinds: Vec<_> = s.doc().unwrap().model.iter().map(|e| e.kind.type_name()).collect();
++        assert!(kinds.contains(&"Line") && kinds.contains(&"Circle"), "{kinds:?}");
++        assert!(submitted().is_empty(), "their edit isn't sent back");
++    }
++
++    #[test]
++    fn bands_are_apart_and_below_the_reserved_handles() {
++        let (a, b) = (band("conn-a"), band("conn-b"));
++        assert_ne!(a, b);
++        assert_eq!(a % (1 << 36), 0);
++        assert!(a.max(b) + (1 << 36) < cadcraft_doc::HANDLE_LIMIT);
++    }
++}

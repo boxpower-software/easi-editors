@@ -1,9 +1,32 @@
 use serde_json::json;
 
 use super::*;
+use crate::edits::{Edit, Request};
 
 fn member(id: &str, user: &str, name: &str, at: i64) -> Value {
     json!({ "connectionId": id, "userId": user, "name": name, "joinedAt": at })
+}
+
+/// The presence states waiting for the host.
+fn presence(live: &mut Live) -> Vec<String> {
+    live.take_outbox()
+        .into_iter()
+        .filter_map(|out| match out {
+            Out::Presence(state) => Some(state),
+            Out::Edits(_) => None,
+        })
+        .collect()
+}
+
+/// The edit requests waiting for the host.
+fn requests(live: &mut Live) -> Vec<Request> {
+    live.take_outbox()
+        .into_iter()
+        .filter_map(|out| match out {
+            Out::Edits(request) => Some(request),
+            Out::Presence(_) => None,
+        })
+        .collect()
 }
 
 fn joined_as_b() -> Live {
@@ -73,35 +96,35 @@ fn a_bad_pointer_is_no_pointer() {
 fn presence_is_sent_when_it_changes_and_at_most_twenty_times_a_second() {
     let mut live = Live::default();
     live.report(Some([1.0, 2.0]), "model", 0.0);
-    assert!(live.take_outbox().is_empty(), "nothing is sent outside a session");
+    assert!(presence(&mut live).is_empty(), "nothing is sent outside a session");
 
     let mut live = joined_as_b();
     live.report(Some([1.0, 2.0]), "model", 0.0);
-    assert_eq!(live.take_outbox(), [r#"{"cursor":[1.0,2.0],"space":"model"}"#]);
+    assert_eq!(presence(&mut live), [r#"{"cursor":[1.0,2.0],"space":"model"}"#]);
     live.report(Some([1.0, 2.0]), "model", 1.0);
-    assert!(live.take_outbox().is_empty(), "unchanged is not sent again");
+    assert!(presence(&mut live).is_empty(), "unchanged is not sent again");
 
     live.report(Some([3.0, 4.0]), "model", 1.0);
-    assert_eq!(live.take_outbox().len(), 1, "a change is sent");
+    assert_eq!(presence(&mut live).len(), 1, "a change is sent");
     live.report(Some([5.0, 6.0]), "model", 1.01);
-    assert!(live.take_outbox().is_empty(), "too soon after the last one");
+    assert!(presence(&mut live).is_empty(), "too soon after the last one");
     assert!(live.flush(1.02), "still waiting: the app repaints to send it");
     live.report(Some([7.0, 8.0]), "model", 1.03); // the newest replaces what waits
     assert!(!live.flush(1.06));
-    assert_eq!(live.take_outbox(), [r#"{"cursor":[7.0,8.0],"space":"model"}"#]);
+    assert_eq!(presence(&mut live), [r#"{"cursor":[7.0,8.0],"space":"model"}"#]);
 
     live.report(None, "model", 2.0);
-    assert_eq!(live.take_outbox(), [r#"{"cursor":null,"space":"model"}"#]);
+    assert_eq!(presence(&mut live), [r#"{"cursor":null,"space":"model"}"#]);
 }
 
 #[test]
 fn someone_new_is_sent_the_pointer_again() {
     let mut live = joined_as_b();
     live.report(Some([1.0, 2.0]), "model", 0.0);
-    live.take_outbox();
+    presence(&mut live);
     live.apply("memberJoined", &member("c", "3", "Cy", 30));
     live.report(Some([1.0, 2.0]), "model", 1.0);
-    assert_eq!(live.take_outbox().len(), 1);
+    assert_eq!(presence(&mut live).len(), 1);
 }
 
 #[test]
@@ -122,4 +145,131 @@ fn a_person_keeps_their_colour_and_gets_initials() {
     assert_eq!(a.initials(), "AL");
     assert_eq!(Member { name: "".into(), ..a.clone() }.initials(), "?");
     assert_eq!(Member { name: "(Bo) [Ng]".into(), ..a }.initials(), "BN");
+}
+
+// ---- edits --------------------------------------------------------------------------------------
+
+fn joined_at(seq: u64, from: Option<u64>) -> Live {
+    let mut live = Live::default();
+    let mut data = json!({ "connectionId": "b", "members": [member("a", "1", "Ada", 10), member("b", "2", "Bo", 20)], "seq": seq });
+    if let Some(from) = from {
+        data["from"] = json!(from);
+    }
+    live.apply("joined", &data);
+    live
+}
+
+fn op(seq: u64, by: &str, payload: &str) -> Value {
+    json!({ "seq": seq, "baseSeq": 0, "connectionId": by, "userId": "1", "payload": payload })
+}
+
+fn theirs(seq: u64, payload: &str) -> Edit {
+    Edit::Theirs { seq, payload: payload.into() }
+}
+
+#[test]
+fn a_join_catches_up_from_where_the_opened_file_stands() {
+    let mut live = joined_at(7, Some(4));
+    assert_eq!(live.applied(), Some(4));
+    assert_eq!(requests(&mut live), [Request::Since { after: 4 }, Request::Applied { seq: 4 }]);
+    live.apply("since", &json!({ "resync": false, "head": 7, "ops": [op(5, "a", "e5"), op(6, "a", "e6")], "more": true }));
+    assert_eq!(live.take_edits(), [theirs(5, "e5"), theirs(6, "e6")]);
+    assert_eq!(requests(&mut live), [Request::Since { after: 6 }, Request::Applied { seq: 6 }], "more: ask again from the last");
+    live.apply("since", &json!({ "resync": false, "head": 7, "ops": [op(7, "a", "e7")], "more": false }));
+    assert_eq!(live.take_edits(), [theirs(7, "e7")]);
+    assert_eq!(live.applied(), Some(7));
+}
+
+#[test]
+fn without_a_starting_point_a_join_starts_at_the_rooms_latest() {
+    let mut live = joined_at(9, None);
+    assert_eq!(live.applied(), Some(9));
+    assert_eq!(requests(&mut live), [Request::Applied { seq: 9 }], "nothing to catch up");
+}
+
+#[test]
+fn the_others_edits_wait_for_the_ones_before_them() {
+    let mut live = joined_at(0, None);
+    live.apply("ops", &op(2, "a", "two"));
+    assert!(live.take_edits().is_empty(), "1 is missing");
+    live.apply("ops", &op(1, "a", "one"));
+    assert_eq!(live.take_edits(), [theirs(1, "one"), theirs(2, "two")]);
+    live.apply("ops", &op(2, "a", "two again"));
+    assert!(live.take_edits().is_empty(), "an edit already applied is not applied twice");
+}
+
+#[test]
+fn this_editors_edit_comes_back_in_its_place() {
+    let mut live = joined_at(0, None);
+    requests(&mut live);
+    let id = live.submit("mine".into()).unwrap();
+    assert_eq!(requests(&mut live), [Request::Submit { id, base: 0, payload: "mine".into() }]);
+    assert!(live.has_unnumbered());
+    // Someone else's was numbered first, but its news comes after the hub's answer to ours.
+    live.apply("submitted", &json!({ "id": id, "seq": 2 }));
+    assert!(!live.has_unnumbered());
+    assert!(live.take_edits().is_empty(), "1 is missing");
+    live.apply("ops", &op(1, "a", "theirs"));
+    assert_eq!(live.take_edits(), [theirs(1, "theirs"), Edit::Mine { id, seq: 2 }]);
+}
+
+#[test]
+fn a_rejoin_sends_unnumbered_edits_again_and_catches_up_from_the_last_applied() {
+    let mut live = joined_at(3, None);
+    let id = live.submit("mine".into()).unwrap();
+    requests(&mut live);
+    // The connection dropped; the new one hears the room is at 5, and the host's starting point
+    // (for the file it opened) no longer matters.
+    live.apply("joined", &json!({ "connectionId": "b2", "members": [], "seq": 5, "from": 1 }));
+    assert_eq!(requests(&mut live), [Request::Since { after: 3 }, Request::Submit { id, base: 3, payload: "mine".into() }]);
+    // The catch-up brings this editor's own edit back, numbered under the old connection.
+    live.apply("since", &json!({ "resync": false, "head": 5, "ops": [op(4, "b", "mine"), op(5, "a", "five")], "more": false }));
+    assert_eq!(live.take_edits(), [theirs(4, "mine"), theirs(5, "five")]);
+    live.apply("submitted", &json!({ "id": id, "seq": 6 }));
+    live.apply("ops", &op(7, "a", "seven"));
+    assert_eq!(live.take_edits(), [Edit::Mine { id, seq: 6 }, theirs(7, "seven")]);
+}
+
+#[test]
+fn an_edit_the_hub_refuses_is_sent_again_then_given_up() {
+    let mut live = joined_at(0, None);
+    requests(&mut live);
+    let id = live.submit("too big".into()).unwrap();
+    for _ in 0..2 {
+        live.apply("submitFailed", &json!({ "id": id }));
+        assert!(matches!(requests(&mut live).as_slice(), [Request::Submit { .. }, ..]), "sent again");
+    }
+    // Every request so far was its first send plus two more: the third refusal gives it up.
+    requests(&mut live);
+    live.apply("submitFailed", &json!({ "id": id }));
+    assert_eq!(live.take_edits(), [Edit::Dropped { id }]);
+    assert!(!live.has_unnumbered());
+}
+
+#[test]
+fn a_gap_that_stays_open_is_filled_from_the_room() {
+    let mut live = joined_at(0, None);
+    requests(&mut live);
+    live.apply("ops", &op(2, "a", "two"));
+    live.tick(10.0);
+    live.tick(12.0);
+    assert!(requests(&mut live).iter().all(|r| !matches!(r, Request::Since { .. })), "not yet");
+    live.tick(13.5);
+    assert!(requests(&mut live).contains(&Request::Since { after: 0 }));
+    live.tick(14.0);
+    assert!(requests(&mut live).is_empty(), "asked once while the answer is on its way");
+}
+
+#[test]
+fn a_room_that_lost_the_edits_asks_for_a_reload() {
+    let mut live = joined_at(5, Some(1));
+    live.apply("since", &json!({ "resync": true, "head": 5, "ops": [], "more": false }));
+    assert!(live.needs_reload());
+}
+
+#[test]
+fn nothing_is_submitted_outside_a_session() {
+    let mut live = Live::default();
+    assert_eq!(live.submit("x".into()), None);
+    assert!(requests(&mut live).is_empty());
 }

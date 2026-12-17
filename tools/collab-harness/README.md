@@ -12,7 +12,12 @@ A local stand-in for EASI's editor page, for trying live editing (EASW-647) with
 |---|---|---|
 | hub | each event (`joined`, `memberJoined`, `memberLeft`, `presence`, `ops`, `saved`) | the frame, as `{ type: "<app>:collab", event, data }` |
 | frame | `{ type: "<app>:collab-presence", state }` | `hub.invoke("UpdatePresence", state)` |
+| frame | `{ type: "<app>:collab-submit", id, baseSeq, payload }` | `hub.invoke("SubmitOps", baseSeq, payload)`, answered to the frame as `collab` `submitted { id, seq }`, or `submitFailed { id }` |
+| frame | `{ type: "<app>:collab-since", afterSeq }` | `hub.invoke("OpsSince", afterSeq)`, answered to the frame as `collab` `since { resync, head, ops, more }` |
+| frame | `{ type: "<app>:collab-applied", seq }` | kept: the edits through `seq` are in the document, so a save holds them (`Saved(versionId, seq)`) |
 | harness | every 30 s | `hub.invoke("Heartbeat")` |
+
+Before `joined` reaches the frame, the page adds `from`: where the file it opened stands in the room's edits. If the room's last save (`joined.saved`) is the version the page opened, `from` is that save's `throughSeq`, and the editor catches up from there. Otherwise `from` is the room's latest (`joined.seq`). When the room has no save yet and nobody else is in it, the page first records the opened version at the room's latest (`Saved(versionId, seq)`), so later joiners can catch up. The harness opens the same sample every time and calls it version 1.
 
 The page opens the file before it joins the room, because the editor takes the document on screen at join time as the shared one.
 

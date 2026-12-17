@@ -1,6 +1,7 @@
-//! The host side, in the browser: `<app>:collab` messages from the same-origin parent page in,
-//! `<app>:collab-presence` out. Heard only from `?host=parent` framing (the parent window, this
-//! origin), as craft-web-host hears its own messages.
+//! The host side, in the browser: `<app>:collab` messages from the same-origin parent page in;
+//! `<app>:collab-presence`, `-submit`, `-since` and `-applied` out. Heard only from
+//! `?host=parent` framing (the parent window, this origin), as craft-web-host hears its own
+//! messages.
 
 use std::cell::RefCell;
 
@@ -69,19 +70,43 @@ pub(crate) fn pump() {
     });
 }
 
-/// Posts this person's presence to the host.
+/// Posts what waits for the host: presence as `<app>:collab-presence { state }`; edits as
+/// `<app>:collab-submit { id, baseSeq, payload }`, `<app>:collab-since { afterSeq }` and
+/// `<app>:collab-applied { seq }`.
 pub(crate) fn post_outbox() {
-    let states = crate::with(crate::Live::take_outbox);
-    if states.is_empty() {
+    let out = crate::with(crate::Live::take_outbox);
+    if out.is_empty() {
         return;
     }
     HOST.with(|host| {
         let Some(host) = host.borrow().as_ref().map(|h| (h.app, h.parent.clone(), h.origin.clone())) else { return };
         let (app, parent, origin) = host;
-        for state in states {
+        for item in out {
             let message = js_sys::Object::new();
-            let _ = js_sys::Reflect::set(&message, &"type".into(), &format!("{app}:collab-presence").into());
-            let _ = js_sys::Reflect::set(&message, &"state".into(), &state.into());
+            let set = |key: &str, value: wasm_bindgen::JsValue| {
+                let _ = js_sys::Reflect::set(&message, &key.into(), &value);
+            };
+            // Numbers stay well inside a double's exact range (ids and seqs count up from 1).
+            match item {
+                crate::Out::Presence(state) => {
+                    set("type", format!("{app}:collab-presence").into());
+                    set("state", state.into());
+                }
+                crate::Out::Edits(crate::Request::Submit { id, base, payload }) => {
+                    set("type", format!("{app}:collab-submit").into());
+                    set("id", (id as f64).into());
+                    set("baseSeq", (base as f64).into());
+                    set("payload", payload.into());
+                }
+                crate::Out::Edits(crate::Request::Since { after }) => {
+                    set("type", format!("{app}:collab-since").into());
+                    set("afterSeq", (after as f64).into());
+                }
+                crate::Out::Edits(crate::Request::Applied { seq }) => {
+                    set("type", format!("{app}:collab-applied").into());
+                    set("seq", (seq as f64).into());
+                }
+            }
             let _ = parent.post_message(&message, &origin);
         }
     });
