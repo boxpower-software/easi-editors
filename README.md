@@ -29,6 +29,8 @@ apps/<app>/patches/       our changes in behaviour, applied in order to the clea
 apps/<app>/PATCHES.md     what each patch does, why, and when it can be dropped
 assets/                   BoxPower's mark (tab icon, and the pixels patches draw in place of upstream artwork)
 tools/editors.py          checkout, prepare, scan, build, install
+tools/collab-harness/     a stand-in for EASI's editor page, for trying live editing locally
+shared/<crate>/           our own Rust crates, copied into every app at crates/<crate> (easi-collab: live editing)
 .github/workflows/        build on every PR, release on a tag, monthly upstream sync
 ```
 

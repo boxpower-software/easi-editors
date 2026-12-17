@@ -27,7 +27,11 @@ allow = [
 replace = []
 
 [tests]
-commands = ["cargo test --quiet -p pdfcraft-ui-egui --lib"]
+commands = [
+  "cargo test --quiet -p pdfcraft-ui-egui --lib",
+  # easi-editors' shared crate for live editing (shared/easi-collab).
+  "cargo test --quiet -p easi-collab",
+]
 # Needs a local LibreOffice that can convert (desktop Office import).
 skip = [
   "file_open_converts_an_office_document_on_the_worker",

@@ -1,0 +1,75 @@
+diff --git a/apps/deckcraft-web/Cargo.toml b/apps/deckcraft-web/Cargo.toml
+index e8b6b39..99be2e9 100644
+--- a/apps/deckcraft-web/Cargo.toml
++++ b/apps/deckcraft-web/Cargo.toml
+@@ -14,6 +14,8 @@ name = "deckcraft-web"
+ path = "src/main.rs"
+ 
+ [dependencies]
++# EASI: live editing (EASW-647), easi-editors' shared crate.
++easi-collab = { path = "../../crates/easi-collab" }
+ deckcraft-engine = { workspace = true }
+ deckcraft-ui-egui = { workspace = true }
+ # The page command API (storytold/craft-libs#413): window.deckcraft over the control channel.
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 86e5e65..aab6640 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -83,6 +83,10 @@ pub fn start() {
+                         crate::host::Bridge::set_author(&mut app, &author);
+                     }
+                     crate::api::install(&mut app, cc.egui_ctx.clone());
++                    if app_bridge.is_some() {
++                        // EASI: live editing (EASW-647); the host page relays the editors hub.
++                        easi_collab::connect("deckcraft", &cc.egui_ctx);
++                    }
+                     Ok(Box::new(WebShell { app, inbox, bridge: app_bridge }))
+                 }),
+             )
+@@ -133,6 +137,8 @@ impl eframe::App for WebShell {
+         if let Some(bridge) = &self.bridge {
+             bridge.open_files(&mut self.app);
+         }
++        // EASI: what the editors hub sent through the host page (EASW-647).
++        easi_collab::pump();
+         self.app.logic(ctx);
+         self.app.close_path(ctx);
+         if let Some(bridge) = &self.bridge {
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index dfcd6c5..03a8a2b 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -9,6 +9,8 @@ description = "DeckCraft egui frontend (PowerPoint-style UI); swappable — noth
+ workspace = true
+ 
+ [dependencies]
++# EASI: live editing (EASW-647), easi-editors' shared crate.
++easi-collab = { path = "../easi-collab" }
+ deckcraft-geom = { workspace = true }
+ deckcraft-color = { workspace = true }
+ deckcraft-model = { workspace = true }
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 9a2768d..bc0f75a 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -363,6 +363,20 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
+             painter.rect_filled(thumb.shrink(2.0), CornerRadius::same(3), fill);
+         }
+     }
++    live_presence(app, ui, xf, avail);
++}
++
++/// EASI: the others in a live session (EASW-647), over the canvas: their pointers on the slide (or
++/// master, or layout) on screen and their avatars. A pointer travels in slide units; the space is
++/// the slide's id, so it follows the slide when slides move.
++fn live_presence(app: &SlideApp, ui: &mut Ui, xf: Xf, avail: Rect) {
++    let Some(d) = app.session.active() else { return };
++    let space = match d.selection.target {
++        Target::Slides => d.doc.slides.get(d.selection.slide).map_or_else(String::new, |s| format!("slide:{}", s.id.0)),
++        other => format!("{other:?}"),
++    };
++    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| avail.contains(*p)).map(|p| xf.to_slide(p)).map(|p| [p.x, p.y]);
++    easi_collab::Canvas { doc: d.uid, space: &space, rect: avail, pointer }.show(ui, |[x, y]| xf.to_screen(Point::new(x, y)));
+ }
+ 
+ /// Screen rect of a slide-space box (rotation ignored).

@@ -14,5 +14,9 @@ allow = []
 replace = []
 
 [tests]
-commands = ["cargo test --quiet -p deckcraft-ui-egui --lib"]
+commands = [
+  "cargo test --quiet -p deckcraft-ui-egui --lib",
+  # easi-editors' shared crate for live editing (shared/easi-collab).
+  "cargo test --quiet -p easi-collab",
+]
 skip = []

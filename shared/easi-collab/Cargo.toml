@@ -1,0 +1,17 @@
+[package]
+name = "easi-collab"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "EASI: live editing in the EASI editors (EASW-647). Who else has the file open, and their cursors."
+
+# Copied into each app's tree at crates/easi-collab by tools/editors.py (a workspace member there,
+# so these resolve to the app's own versions).
+[dependencies]
+egui = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Window", "Location", "MessageEvent"] }
