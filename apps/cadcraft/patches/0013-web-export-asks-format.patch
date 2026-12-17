@@ -1,0 +1,257 @@
+diff --git a/apps/cadcraft-web/src/host.rs b/apps/cadcraft-web/src/host.rs
+index 5b96129..4e190bb 100644
+--- a/apps/cadcraft-web/src/host.rs
++++ b/apps/cadcraft-web/src/host.rs
+@@ -16,7 +16,10 @@
+ //!   stores the file and reports failures itself. EASI CAD: `saveAs` is `true` for SAVEAS's
+ //!   file (File › Save As; the host asks for the new file's name and keeps it beside the one it
+ //!   opened) and `false` for SAVE and exports
+-//!   ([`cadcraft_engine::cmd::file::delivering_save_as`]).
++//!   ([`cadcraft_engine::cmd::file::delivering_save_as`]). EASI CAD: an export (EXPORT, a plot)
++//!   also says `export: true` ([`cadcraft_engine::cmd::file::delivering_export`]), as GridCraft's
++//!   bridge does: the host keeps it as a file of its own, not as the drawing's next version. The
++//!   pinned `craft-web-host` can't add the field, so the bridge posts that one message itself.
+ //! - `cadcraft:dirty` whenever unsaved changes appear or go away, `cadcraft:failed` when the app
+ //!   couldn't start.
+ //! - EASI CAD: `cadcraft:name` (from a `?host=parent` page): `{ name }`, the active drawing's file
+@@ -50,6 +53,8 @@ thread_local! {
+ #[derive(Clone)]
+ pub struct Bridge {
+     host: Rc<Host>,
++    /// The app's canvas: a page host (`data-host="page"`) hears its messages there.
++    canvas: web_sys::HtmlCanvasElement,
+     /// File names the host gave the active drawing since the last frame (`cadcraft:name`).
+     names: Rc<RefCell<Vec<String>>>,
+ }
+@@ -59,7 +64,7 @@ impl Bridge {
+     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
+     /// with downloads), or a parent on another origin.
+     pub fn connect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), names: Rc::default() })
++        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), canvas: canvas.clone(), names: Rc::default() })
+     }
+ 
+     /// Make this the bridge [`deliver`] uses.
+@@ -131,8 +136,40 @@ impl Bridge {
+     }
+ 
+     fn post_save(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
++        if cadcraft_engine::cmd::file::delivering_export() {
++            return self.post_export(name, bytes);
++        }
+         self.host.post_save(name, bytes, None, cadcraft_engine::cmd::file::delivering_save_as())
+     }
++
++    /// EASI CAD: `cadcraft:save { name, bytes, saveAs: false, export: true }`, through the same
++    /// transport as the crate's messages (as GridCraft's bridge posts its exports).
++    fn post_export(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
++        let error = |e: wasm_bindgen::JsValue| e.as_string().unwrap_or_else(|| format!("{e:?}"));
++        let buffer = js_sys::Uint8Array::from(bytes).buffer();
++        let payload = js_sys::Object::new();
++        let set = |key: &str, value: wasm_bindgen::JsValue| js_sys::Reflect::set(&payload, &key.into(), &value).map(|_| ());
++        let kind = craft_web_host::message_type(APP, "save");
++        set("name", craft_web_host::file_name(Some(name), "document").into()).map_err(error)?;
++        set("bytes", buffer.clone().into()).map_err(error)?;
++        set("saveAs", false.into()).map_err(error)?;
++        set("export", true.into()).map_err(error)?;
++        match self.host.mode() {
++            Mode::Parent => {
++                set("type", kind.as_str().into()).map_err(error)?;
++                let window = web_sys::window().ok_or("no browser window")?;
++                let parent = window.parent().map_err(error)?.ok_or("the page that embeds CADCraft is gone")?;
++                let origin = window.location().origin().map_err(error)?;
++                parent.post_message_with_transfer(&payload, &origin, &js_sys::Array::of1(&buffer)).map_err(error)
++            }
++            Mode::Page => {
++                let init = web_sys::CustomEventInit::new();
++                init.set_detail(&payload.into());
++                let event = web_sys::CustomEvent::new_with_event_init_dict(&kind, &init).map_err(error)?;
++                self.canvas.dispatch_event(&event).map(|_| ()).map_err(error)
++            }
++        }
++    }
+ }
+ 
+ /// The engine's delivery hook in host mode ([`cadcraft_engine::cmd::file::set_deliver`]): hand
+diff --git a/crates/engine/src/cmd/exchange.rs b/crates/engine/src/cmd/exchange.rs
+index f7a2fbc..f60dd8a 100644
+--- a/crates/engine/src/cmd/exchange.rs
++++ b/crates/engine/src/cmd/exchange.rs
+@@ -107,7 +107,9 @@ pub(super) fn deliver_file(cmd: &str, path: &str, bytes: &[u8], hook: Option<sup
+         _ => "application/octet-stream",
+     };
+     let deliver = hook.ok_or_else(|| bad(cmd, "files can't be written in this build; omit `path` to get the file as base64 `data`"))?;
+-    deliver(&name, mime, bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))
++    // EASI CAD: everything delivered here is a file of its own (EXPORT, plots, a layout saved
++    // as a drawing), which a host keeps beside the drawing's file.
++    super::file::exporting(|| deliver(&name, mime, bytes)).map_err(|e| bad(cmd, format!("{name}: {e}")))
+ }
+ 
+ // ---------- EXPORT ----------
+@@ -686,6 +688,23 @@ mod tests {
+     use super::*;
+     use serde_json::json;
+ 
++    /// EASI CAD: what EXPORT and the plots (EXPORTPDF, PUBLISH) hand the host is an export, so a
++    /// host that keeps files stores it as a file of its own: Export › DWG from SLD.dwg is not a
++    /// new version of SLD.dwg. Outside a delivery nothing is an export.
++    #[test]
++    fn exchange_deliveries_are_exports() {
++        thread_local! {
++            static SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++        }
++        fn hook(_: &str, _: &str, _: &[u8]) -> std::result::Result<(), String> {
++            SEEN.with(|c| c.set(Some(crate::cmd::file::delivering_export())));
++            Ok(())
++        }
++        super::deliver_file("export", "plan.dwg", b"x", Some(hook)).unwrap();
++        assert_eq!(SEEN.with(std::cell::Cell::get), Some(true));
++        assert!(!crate::cmd::file::delivering_export());
++    }
++
+     static DELIVERED: std::sync::Mutex<Vec<(String, String, usize)>> = std::sync::Mutex::new(Vec::new());
+ 
+     fn record(name: &str, mime: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 6ec944e..cae39da 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -234,6 +234,8 @@ thread_local! {
+     static SAVING_AS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     /// Set by [`as_plain_save`]: the SAVEAS that runs in it is a Save.
+     static PLAIN_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// EASI CAD: whether the file being delivered is an export ([`delivering_export`]).
++    static EXPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+ /// Run `f`, whose SAVEAS is the user's Save (QSAVE of a drawing opened from bytes, which has a
+@@ -252,6 +254,22 @@ pub fn delivering_save_as() -> bool {
+     SAVING_AS.with(std::cell::Cell::get)
+ }
+ 
++/// EASI CAD: whether the delivery in progress is an export (EXPORT, a plot, a layout saved as a
++/// drawing): a file of its own that the drawing doesn't become. A host page that keeps files
++/// (EASI CAD) stores it beside the drawing's file, never as that file's next version.
++pub fn delivering_export() -> bool {
++    EXPORTING.with(std::cell::Cell::get)
++}
++
++/// Run `f` with [`delivering_export`] answering `true`, then put it back.
++#[cfg(any(test, target_arch = "wasm32"))]
++pub(crate) fn exporting<T>(f: impl FnOnce() -> T) -> T {
++    let before = EXPORTING.with(|c| c.replace(true));
++    let out = f();
++    EXPORTING.with(|c| c.set(before));
++    out
++}
++
+ /// Run `f` with [`delivering_save_as`] answering `save_as`, then put it back.
+ fn delivering<T>(save_as: bool, f: impl FnOnce() -> T) -> T {
+     let before = SAVING_AS.with(|c| c.replace(save_as));
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 2793c80..20bbce0 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -31,6 +31,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
+         "about" => about(ctx, &mut open),
+         "preview" => crate::exchange::dialog(app, ctx, &mut open),
+         "pdfimport" => crate::exchange::pdf_dialog(app, ctx, &mut open),
++        "exportformat" => crate::exchange::export_format_dialog(app, ctx, &mut open),
+         "commands" => commands(app, ctx, &mut open),
+         "bedit" => crate::bedit::dialog(app, ctx, &mut open),
+         "authoring" => crate::bedit::authoring_dialog(app, ctx, &mut open),
+diff --git a/crates/ui-egui/src/exchange.rs b/crates/ui-egui/src/exchange.rs
+index 5c74397..090bee9 100644
+--- a/crates/ui-egui/src/exchange.rs
++++ b/crates/ui-egui/src/exchange.rs
+@@ -44,9 +44,48 @@ pub fn route(app: &mut CadApp, id: &str) -> Result<Value, String> {
+         "publish" => app
+             .pick_then(Pick::Save(format!("{stem}.pdf")), |app, path| app.run("publish", json!({ "path": path })))
+             .unwrap_or_else(|| no_picker(app, "PUBLISH", "publish {}")),
+-        _ => app
+-            .pick_then(Pick::Save(format!("{stem}.svg")), |app, path| app.run("export", json!({ "path": path })))
+-            .unwrap_or_else(|| no_picker(app, "EXPORT", r#"export {"format": "svg"}"#)),
++        // EASI CAD: the web's save picker keeps the name it is offered (a download; EASI's Save
++        // As can't change the extension), so the format is chosen first.
++        _ if app.services.no_file_system && app.services.pick_save.is_some() => {
++            app.ui.dialog = Some("exportformat".into());
++            Ok(Value::Null)
++        }
++        _ => export_as(app, &stem, "svg"),
++    }
++}
++
++/// Name the export `<stem>.<format>` in the save picker, then write it there.
++fn export_as(app: &mut CadApp, stem: &str, format: &str) -> Result<Value, String> {
++    app.pick_then(Pick::Save(format!("{stem}.{format}")), |app, path| app.run("export", json!({ "path": path })))
++        .unwrap_or_else(|| no_picker(app, "EXPORT", r#"export {"format": "svg"}"#))
++}
++
++/// EASI CAD: File › Export…'s format, asked first where the save picker can't change it.
++pub fn export_format_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
++    let mut chosen = None;
++    let mut cancel = false;
++    egui::Window::new(crate::tl!("Export")).id(egui::Id::unique("cc_export_format")).open(open).collapsible(false).resizable(false).show(ctx, |ui| {
++        ui.label(crate::tl!("Export the drawing as:"));
++        ui.horizontal(|ui| {
++            for format in ["dxf", "dwg", "pdf", "png", "svg"] {
++                if ui.button(format.to_ascii_uppercase()).clicked() {
++                    chosen = Some(format);
++                }
++            }
++        });
++        cancel = ui.button(crate::tl!("Cancel")).clicked();
++    });
++    if cancel || crate::framework::escape_pressed(ctx) {
++        *open = false;
++    }
++    if let Some(format) = chosen {
++        *open = false;
++        let title = app.session.state().map(|s| s.title.clone()).unwrap_or_default();
++        let stem = std::path::Path::new(&title).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty());
++        let stem = stem.unwrap_or_else(|| "Drawing".into());
++        if let Err(e) = export_as(app, &stem, format) {
++            app.set_status(e);
++        }
+     }
+ }
+ 
+@@ -617,4 +656,38 @@ mod tests {
+         assert_eq!(app.session.docs.len(), 4, "a file nothing asked for opens");
+     }
+ 
++    /// EASI CAD: on the web the save picker can't change a file's type (the browser downloads the
++    /// name it is given; EASI's Save As keeps the extension it is offered), so File › Export… asks
++    /// for the format first, then names the file in it. Cancel exports nothing.
++    #[test]
++    fn export_on_the_web_asks_for_the_format_first() {
++        use egui::accesskit::Role;
++        use egui_kittest::kittest::Queryable;
++        let asked = Rc::new(RefCell::new(Vec::new()));
++        let log = asked.clone();
++        let mut app = web_app();
++        app.services.pick_save = Some(Box::new(move |name: &str| {
++            log.borrow_mut().push(name.to_string());
++            None
++        }));
++        app.start("export");
++        assert!(asked.borrow().is_empty(), "no file is named before the format is chosen");
++        assert_eq!(app.ui.dialog.as_deref(), Some("exportformat"));
++        let mut h = web_harness(app);
++        h.run_steps(3);
++        for format in ["DXF", "DWG", "PDF", "PNG", "SVG"] {
++            h.get_by_role_and_label(Role::Button, format);
++        }
++        h.get_by_role_and_label(Role::Button, "DWG").click();
++        h.run_steps(3);
++        assert_eq!(*asked.borrow(), ["Drawing1.dwg"]);
++        assert!(h.state().ui.dialog.is_none());
++
++        h.state_mut().start("export");
++        h.run_steps(3);
++        h.get_by_role_and_label(Role::Button, "Cancel").click();
++        h.run_steps(3);
++        assert_eq!(asked.borrow().len(), 1, "Cancel names no file");
++        assert!(h.state().ui.dialog.is_none());
++    }
+ }
