@@ -1,0 +1,97 @@
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 3f74746..57c78f0 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -42,6 +42,9 @@ pub mod finddlg;
+ pub mod hatchdlg;
+ mod line_editor;
+ pub mod host_name;
++/// EASI CAD: what the tests share.
++#[cfg(test)]
++pub(crate) mod test_support;
+ mod data_names;
+ mod mtext_editor;
+ mod panel_state;
+@@ -180,12 +183,13 @@ impl SaveFormat {
+     }
+ 
+     /// The name Save As suggests: this format's extension, replacing a drawing's own (DWG, DXF or
+-    /// DWT, from a drawing opened from a file); any other extension is kept.
++    /// DWT, from a drawing opened from a file) or, in EASI CAD, that of a PDF or SVG it was read
++    /// from (saved as a drawing, not plotted back); any other extension is kept.
+     pub fn suggested_name(self, title: Option<&str>) -> String {
+         let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) else { return format!("Drawing.{}", self.as_str()) };
+         let path = std::path::Path::new(t);
+         match path.extension().and_then(|e| e.to_str()) {
+-            Some(e) if ["dwg", "dxf", "dwt"].iter().any(|d| d.eq_ignore_ascii_case(e)) => {
++            Some(e) if ["dwg", "dxf", "dwt", "pdf", "svg", "svgz"].iter().any(|d| d.eq_ignore_ascii_case(e)) => {
+                 // the extension is ASCII, so this is a char boundary
+                 let stem = t.get(..t.len().saturating_sub(e.len() + 1)).unwrap_or(t);
+                 format!("{stem}.{}", self.as_str())
+@@ -1555,7 +1559,13 @@ mod tests {
+         assert_eq!(SaveFormat::Dwg.suggested_name(Some("v1.2 plan.Dxf")), "v1.2 plan.dwg");
+         assert_eq!(SaveFormat::Dwg.suggested_name(Some("平面図.dxf")), "平面図.dwg");
+         assert_eq!(SaveFormat::Dwg.suggested_name(Some(".dxf")), ".dxf.dwg", "a dot file has no extension");
+-        assert_eq!(SaveFormat::Dxf.suggested_name(Some("logo.svg")), "logo.svg", "other files keep their type");
++        // EASI CAD: a drawing read from a PDF or SVG is saved as a drawing, not plotted back to its
++        // source format (EASI's Save As can't change the extension it is offered).
++        assert_eq!(SaveFormat::Dxf.suggested_name(Some("logo.svg")), "logo.dxf");
++        assert_eq!(SaveFormat::Dwg.suggested_name(Some("apartment.pdf")), "apartment.dwg");
++        assert_eq!(SaveFormat::Dxf.suggested_name(Some("Site Plan.PDF")), "Site Plan.dxf");
++        assert_eq!(SaveFormat::Dwg.suggested_name(Some("badge.svgz")), "badge.dwg");
++        assert_eq!(SaveFormat::Dwg.suggested_name(Some("notes.txt")), "notes.txt", "other files keep their type");
+         assert_eq!(SaveFormat::Dwg.suggested_name(None), "Drawing.dwg");
+         assert_eq!(SaveFormat::Dwg.suggested_name(Some("  ")), "Drawing.dwg");
+         let ui: UiState = serde_json::from_value(json!({ "saveFormat": "dwg" })).unwrap_or_default();
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 5d1e5ae..70bfa23 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -1162,6 +1162,22 @@ mod tests {
+         Some(egui::KeyboardShortcut::new(m, egui::Key::from_name(key)?))
+     }
+ 
++    /// EASI CAD: Save and Save As on a drawing opened from a PDF name a drawing file in the save
++    /// format ("apartment.dxf"), not the PDF it came from: inside EASI the extension offered is
++    /// the one the file gets, so `apartment.pdf` could only ever be plotted back to a PDF.
++    #[test]
++    fn a_drawing_opened_from_a_pdf_saves_as_a_drawing() {
++        crate::test_support::install_pdf_reader();
++        let (mut app, asked) = app_with_picker(None);
++        app.open_bytes("apartment.pdf", crate::test_support::PDF);
++        assert_eq!(app.session.state().map(|s| s.title.clone()).ok().as_deref(), Some("apartment.pdf"), "{:?}", app.session.log);
++        app.start("qsave");
++        app.start("ui.saveas");
++        app.ui.save_format = crate::SaveFormat::Dwg;
++        app.start("ui.saveas");
++        assert_eq!(*asked.borrow(), vec!["apartment.dxf", "apartment.dxf", "apartment.dwg"]);
++    }
++
+     #[test]
+     fn every_shown_shortcut_runs_its_command() {
+         // Handled outside the table: Delete by the command line (it erases the selection only when
+diff --git a/crates/ui-egui/src/test_support.rs b/crates/ui-egui/src/test_support.rs
+new file mode 100644
+index 0000000..c20aa70
+--- /dev/null
++++ b/crates/ui-egui/src/test_support.rs
+@@ -0,0 +1,19 @@
++//! EASI CAD: what the tests share.
++
++use cadcraft_doc::{Common, Drawing, EntityKind, Line, Space};
++use cadcraft_engine::geom::Vec3;
++use serde_json::Value;
++
++/// A PDF's first bytes, enough for the engine to read it as a PDF.
++pub const PDF: &[u8] = b"%PDF-1.7\nsynthetic\n";
++
++/// Stand in for the PDF library the apps install: any page is one line, (0,0) to (10,0). The
++/// reader is installed once for the whole test binary, so every test that reads a PDF uses this.
++pub fn install_pdf_reader() {
++    fn read(_: &[u8], _: &Value) -> Result<(Drawing, usize), String> {
++        let mut d = Drawing::new_metric();
++        d.add(&Space::Model, Common::default(), EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(10.0, 0.0, 0.0) })).map_err(|e| e.to_string())?;
++        Ok((d, 1))
++    }
++    cadcraft_engine::cmd::exchange::set_pdf_import(read);
++}
