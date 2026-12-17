@@ -1,0 +1,879 @@
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index e57507f..99f8b86 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -162,6 +162,8 @@ impl eframe::App for WebShell {
+         }
+         // EASI: what the editors hub sent through the host page (EASW-647).
+         easi_collab::pump();
++        // EASI: this person's edits to the room, and the others' into the workbook (EASW-647).
++        gridcraft_ui_egui::live_edit::sync(&mut self.app.session, ctx.input(|i| i.time));
+         self.app.logic(ctx);
+         self.app.close_path(ctx);
+         // EASI Sheets: file names the host gave the active workbook (`gridcraft:name`).
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 52a0c64..61e8107 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -379,6 +379,27 @@ impl DocState {
+     pub fn is_dirty(&self) -> bool {
+         !Arc::ptr_eq(&self.wb, &self.saved)
+     }
++    /// EASI live editing (EASW-647): someone else's edit, made to the workbook and to every undo
++    /// and redo step, so that Undo takes back only this person's own edits; then what the changed
++    /// cells feed is worked out again. This person stays on the sheet they were on.
++    pub fn apply_live(&mut self, patch: &gridcraft_model::collab::Patch, skip: &dyn Fn(&gridcraft_model::collab::Key) -> bool) {
++        fn apply(wb: &mut Workbook, patch: &gridcraft_model::collab::Patch, skip: &dyn Fn(&gridcraft_model::collab::Key) -> bool) -> Vec<(usize, CellRef)> {
++            let on = wb.active().map(|s| s.uid.get());
++            let changed = patch.apply(wb, skip);
++            match on.and_then(|uid| wb.sheets.iter().position(|s| s.uid.get() == uid)) {
++                Some(i) => wb.set_active_sheet(i),
++                None => wb.set_active_sheet(wb.active_sheet().min(wb.sheets.len().saturating_sub(1))),
++            }
++            changed
++        }
++        let changed = apply(Arc::make_mut(&mut self.wb), patch, skip);
++        for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
++            apply(Arc::make_mut(&mut step.wb), patch, skip);
++        }
++        self.calc.rebuild(&self.wb);
++        self.calc.cells_changed(Arc::make_mut(&mut self.wb), &changed);
++        self.revision += 1;
++    }
+     pub fn sheet_index(&self) -> usize {
+         self.wb.active_sheet()
+     }
+@@ -614,6 +635,15 @@ impl Session {
+     pub fn doc_mut(&mut self) -> Result<&mut DocState> {
+         self.active_mut().ok_or(EngineError::NoDocument)
+     }
++    /// EASI live editing (EASW-647): the open workbook `uid`, when it can take someone else's edit
++    /// and share this person's: not while an undo group is open on it or a macro is paused in the
++    /// debugger, as their edits are still in the making.
++    pub fn live_doc(&mut self, uid: u64) -> Option<&mut DocState> {
++        if self.groups.iter().any(|g| g.doc == uid) || self.macro_debug.is_some() {
++            return None;
++        }
++        self.docs.iter_mut().find(|d| d.uid == uid)
++    }
+     /// The warning an edit of `at` on `sheet` gets from sheet protection, or `None` when the edit
+     /// is allowed. Front ends ask before opening an editor, so typing into a locked cell never
+     /// leaves a draft that can't be entered (and so blocks saving).
+diff --git a/crates/model/Cargo.toml b/crates/model/Cargo.toml
+index b3352fe..2e486c2 100644
+--- a/crates/model/Cargo.toml
++++ b/crates/model/Cargo.toml
+@@ -21,4 +21,5 @@ gridcraft-formula = { workspace = true }
+ gridcraft-math = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
++log = { workspace = true }
+ thiserror = { workspace = true }
+diff --git a/crates/model/src/collab.rs b/crates/model/src/collab.rs
+new file mode 100644
+index 0000000..319c60a
+--- /dev/null
++++ b/crates/model/src/collab.rs
+@@ -0,0 +1,622 @@
++//! EASI live editing (EASW-647): a workbook edit as it travels between the people who have the
++//! workbook open.
++//!
++//! [`Patch::diff`] works out what changed between two versions of a workbook; [`Patch::apply`]
++//! makes the same change to another copy of it. The units that change, and that conflict (the
++//! later edit in the room's order wins), are [`Key`]s:
++//! - a cell, by sheet name and address. A formula's cached result is not sent: it is worked out
++//!   again where the formula arrives;
++//! - one setting of a sheet (column widths, merges, charts, conditional formats…), by sheet name
++//!   and the setting's name, so that resizing a column doesn't send the sheet's pictures;
++//! - a sheet as a whole (added, removed or renamed) and the order of the sheets;
++//! - one setting of the workbook (defined names, calculation options, cell styles…).
++//!
++//! What each person has of their own is left out: the active sheet, the selection, the scroll
++//! position, the zoom and the sheet view mode. Sheets are matched by name: [`crate::SheetUid`] is
++//! only known to one copy of the app. Styles travel by value with the cells and lines that use
++//! them, since each copy numbers its own.
++
++use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
++use std::sync::Arc;
++
++use gridcraft_core::CellRef;
++use serde::{Deserialize, Serialize};
++use serde_json::{Map, Value as Json};
++
++use crate::cell::Cell;
++use crate::sheet::Sheet;
++use crate::store::CellStore;
++use crate::style::{Style, StyleId, StyleTable};
++use crate::workbook::Workbook;
++
++/// The most an edit sent to the room holds; a larger change goes as several (the room takes up
++/// to 256 KiB).
++pub const MAX_EDIT_BYTES: usize = 200 * 1024;
++
++/// A sheet's settings that are each person's own, by their names in JSON.
++const PERSONAL_SHEET: [&str; 4] = ["view_active", "view_top_left", "zoom", "view"];
++/// A sheet's JSON entries that aren't settings: the name travels as a rename, the cells one by one.
++const NOT_SHEET_SETTINGS: [&str; 2] = ["name", "cells"];
++/// The workbook's entries that aren't shared settings: the sheets and styles travel otherwise,
++/// the active sheet and window are each person's own, and the macros aren't shared yet.
++const NOT_BOOK_SETTINGS: [&str; 6] = ["sheets", "styles", "active_sheet", "view", "vba_project", "macros"];
++
++/// What one change is to: what conflicts with it.
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub enum Key {
++    Cell(String, CellRef),
++    SheetSetting(String, String),
++    Sheet(String),
++    Order,
++    BookSetting(String),
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++pub struct Patch {
++    /// Renamed sheets: (old name, new name).
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub renames: Vec<(String, String)>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub removed: Vec<String>,
++    /// New sheets, by name; their settings and cells follow.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub added: Vec<String>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub settings: Vec<SheetSetting>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub cells: Vec<Put>,
++    /// The sheets' names in order, when it changed.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub order: Option<Vec<String>>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub book: Vec<(String, Option<Json>)>,
++    /// The styles the cells and lines above use, by the sender's numbers.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub styles: BTreeMap<u32, Style>,
++}
++
++/// One setting of a sheet, as JSON; `None` = back to its default.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct SheetSetting {
++    pub sheet: String,
++    pub name: String,
++    pub value: Option<Json>,
++}
++
++/// A cell's content; `None` = cleared.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct Put {
++    pub sheet: String,
++    pub at: CellRef,
++    pub cell: Option<Cell>,
++}
++
++/// Whether two versions of a cell hold the same content. A formula's result is worked out where
++/// it is, so it doesn't count.
++fn same_content(a: Option<&Cell>, b: Option<&Cell>) -> bool {
++    match (a, b) {
++        (Some(a), Some(b)) => a.formula == b.formula && a.style == b.style && a.py == b.py && (b.formula.is_some() || a.value == b.value),
++        (None, None) => true,
++        _ => false,
++    }
++}
++
++/// A sheet's settings as JSON entries, without what [`PERSONAL_SHEET`] and [`NOT_SHEET_SETTINGS`]
++/// name.
++fn sheet_settings(sheet: &Sheet) -> Map<String, Json> {
++    let mut map = json(&bare_sheet(sheet));
++    for name in PERSONAL_SHEET.iter().chain(NOT_SHEET_SETTINGS.iter()) {
++        map.remove(*name);
++    }
++    map
++}
++
++/// Whether a sheet's JSON entry is a setting that travels.
++fn is_sheet_setting(name: &str) -> bool {
++    !PERSONAL_SHEET.contains(&name) && !NOT_SHEET_SETTINGS.contains(&name)
++}
++
++fn json<T: Serialize>(value: &T) -> Map<String, Json> {
++    match serde_json::to_value(value) {
++        Ok(Json::Object(map)) => map,
++        _ => Map::new(),
++    }
++}
++
++/// A copy of the sheet without its cells, what calculation makes of them, and its view.
++fn bare_sheet(sheet: &Sheet) -> Sheet {
++    let mut copy = sheet.clone();
++    copy.cells = CellStore::new();
++    copy.spill.clear();
++    copy.spill_ranges.clear();
++    copy.view_active = CellRef::default();
++    copy.view_top_left = CellRef::default();
++    copy.zoom = 100;
++    copy.view = Default::default();
++    copy.preserved = None;
++    copy
++}
++
++/// The workbook's shared settings as JSON entries.
++fn book_settings(wb: &Workbook) -> Map<String, Json> {
++    let mut map = json(&bare_book(wb));
++    for name in NOT_BOOK_SETTINGS {
++        map.remove(name);
++    }
++    map
++}
++
++fn bare_book(wb: &Workbook) -> Workbook {
++    let mut copy = wb.clone();
++    copy.sheets = Vec::new();
++    copy.styles = StyleTable::default();
++    copy.set_active_sheet(0);
++    copy.view = Default::default();
++    copy.vba_project = None;
++    copy.macros = Default::default();
++    copy.macros_unread = Arc::default();
++    copy.preserved = None;
++    copy.source_dir = None;
++    copy.csv_delimiter = None;
++    copy
++}
++
++/// The entries of `new` that differ from `old`; one `old` holds and `new` doesn't is `None`.
++fn changed(old: &Map<String, Json>, new: &Map<String, Json>) -> Vec<(String, Option<Json>)> {
++    let mut out: Vec<(String, Option<Json>)> = new.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
++    out.extend(old.keys().filter(|k| !new.contains_key(*k)).map(|k| (k.clone(), None)));
++    out
++}
++
++/// The style numbers a row or column setting holds.
++fn line_styles(value: &Json, out: &mut BTreeSet<u32>) {
++    if let Json::Object(lines) = value {
++        for line in lines.values() {
++            if let Some(id) = line.get("style").and_then(Json::as_u64).and_then(|n| u32::try_from(n).ok()) {
++                out.insert(id);
++            }
++        }
++    }
++}
++
++impl Patch {
++    pub fn is_empty(&self) -> bool {
++        self.renames.is_empty()
++            && self.removed.is_empty()
++            && self.added.is_empty()
++            && self.settings.is_empty()
++            && self.cells.is_empty()
++            && self.order.is_none()
++            && self.book.is_empty()
++    }
++
++    /// What changed from `old` to `new`, two versions of one workbook in this copy of the app.
++    pub fn diff(old: &Workbook, new: &Workbook) -> Patch {
++        let mut patch = Patch::default();
++        let before: HashMap<u64, &Arc<Sheet>> = old.sheets.iter().map(|s| (s.uid.get(), s)).collect();
++        let kept: HashSet<u64> = new.sheets.iter().map(|s| s.uid.get()).collect();
++        patch.removed = old.sheets.iter().filter(|s| !kept.contains(&s.uid.get())).map(|s| s.name.clone()).collect();
++        let empty = Sheet::new("");
++        for sheet in &new.sheets {
++            let was = match before.get(&sheet.uid.get()) {
++                Some(was) if Arc::ptr_eq(was, sheet) => continue,
++                Some(was) => {
++                    if was.name != sheet.name {
++                        patch.renames.push((was.name.clone(), sheet.name.clone()));
++                    }
++                    &***was
++                }
++                None => {
++                    patch.added.push(sheet.name.clone());
++                    &empty
++                }
++            };
++            if bare_sheet(was) != bare_sheet(sheet) {
++                for (name, value) in changed(&sheet_settings(was), &sheet_settings(sheet)) {
++                    patch.settings.push(SheetSetting { sheet: sheet.name.clone(), name, value });
++                }
++            }
++            for at in was.cells.diff(&sheet.cells) {
++                let cell = sheet.cells.get(at);
++                if !same_content(was.cells.get(at), cell) {
++                    patch.cells.push(Put { sheet: sheet.name.clone(), at, cell: cell.cloned() });
++                }
++            }
++        }
++        let names = |wb: &Workbook| wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
++        if names(old) != names(new) {
++            patch.order = Some(names(new));
++        }
++        if bare_book(old) != bare_book(new) {
++            patch.book = changed(&book_settings(old), &book_settings(new));
++        }
++        let mut used = BTreeSet::new();
++        patch.cells.iter().filter_map(|p| p.cell.as_ref()).for_each(|c| {
++            used.insert(c.style.0);
++        });
++        patch.settings.iter().filter(|s| s.name == "cols" || s.name == "rows").filter_map(|s| s.value.as_ref()).for_each(|v| line_styles(v, &mut used));
++        patch.styles = used.into_iter().filter(|id| *id != StyleId::DEFAULT.0).map(|id| (id, new.styles.get(StyleId(id)).clone())).collect();
++        patch
++    }
++
++    /// The objects the patch changes.
++    pub fn keys(&self) -> HashSet<Key> {
++        let mut keys = HashSet::new();
++        for (from, to) in &self.renames {
++            keys.insert(Key::Sheet(from.clone()));
++            keys.insert(Key::Sheet(to.clone()));
++        }
++        keys.extend(self.removed.iter().chain(&self.added).map(|n| Key::Sheet(n.clone())));
++        keys.extend(self.settings.iter().map(|s| Key::SheetSetting(s.sheet.clone(), s.name.clone())));
++        keys.extend(self.cells.iter().map(|p| Key::Cell(p.sheet.clone(), p.at)));
++        if self.order.is_some() {
++            keys.insert(Key::Order);
++        }
++        keys.extend(self.book.iter().map(|(n, _)| Key::BookSetting(n.clone())));
++        keys
++    }
++
++    /// Makes the change to `wb`, except to what `skip` says. Returns the cells it changed, by
++    /// sheet index (after the change) and address.
++    pub fn apply(&self, wb: &mut Workbook, skip: &dyn Fn(&Key) -> bool) -> Vec<(usize, CellRef)> {
++        let index = |wb: &Workbook, name: &str| wb.sheets.iter().position(|s| s.name == name);
++        let mut ids: HashMap<u32, StyleId> = HashMap::new();
++        let mut local = |wb: &mut Workbook, id: StyleId| match self.styles.get(&id.0) {
++            Some(style) => *ids.entry(id.0).or_insert_with(|| wb.styles.intern(style.clone())),
++            None => StyleId::DEFAULT,
++        };
++
++        for (from, to) in &self.renames {
++            if skip(&Key::Sheet(from.clone())) || skip(&Key::Sheet(to.clone())) || index(wb, to).is_some() {
++                continue;
++            }
++            if let Some(i) = index(wb, from) {
++                Arc::make_mut(&mut wb.sheets[i]).name = to.clone();
++            }
++        }
++        for name in &self.removed {
++            if !skip(&Key::Sheet(name.clone()))
++                && let Some(i) = index(wb, name)
++                && wb.sheets.len() > 1
++            {
++                wb.sheets.remove(i);
++            }
++        }
++        for name in &self.added {
++            if !skip(&Key::Sheet(name.clone())) && index(wb, name).is_none() {
++                wb.sheets.push(Arc::new(Sheet::new(name.clone())));
++            }
++        }
++
++        let mut by_sheet: BTreeMap<&str, Vec<&SheetSetting>> = BTreeMap::new();
++        for s in &self.settings {
++            if is_sheet_setting(&s.name) && !skip(&Key::SheetSetting(s.sheet.clone(), s.name.clone())) {
++                by_sheet.entry(&s.sheet).or_default().push(s);
++            }
++        }
++        for (name, settings) in by_sheet {
++            let Some(i) = index(wb, name) else { continue };
++            let sheet = &wb.sheets[i];
++            // The whole sheet but its cells, so that it reads back; the settings that came replace
++            // their own entries.
++            let mut map = json(&bare_sheet(sheet));
++            for s in &settings {
++                match &s.value {
++                    Some(v) => map.insert(s.name.clone(), v.clone()),
++                    None => map.remove(&s.name),
++                };
++            }
++            let mut new: Sheet = match serde_json::from_value(Json::Object(map)) {
++                Ok(new) => new,
++                Err(e) => {
++                    log::warn!("live editing: settings of sheet {name} left out: {e}");
++                    continue;
++                }
++            };
++            let lines = settings.iter().any(|s| s.name == "cols" || s.name == "rows");
++            let old = &wb.sheets[i];
++            new.uid = old.uid;
++            new.file_id = old.file_id;
++            new.cells = old.cells.clone();
++            new.spill = old.spill.clone();
++            new.spill_ranges = old.spill_ranges.clone();
++            new.view_active = old.view_active;
++            new.view_top_left = old.view_top_left;
++            new.zoom = old.zoom;
++            new.view = old.view;
++            new.preserved = old.preserved.clone();
++            if lines {
++                for info in new.cols.values_mut().chain(new.rows.values_mut()) {
++                    if let Some(id) = info.style {
++                        info.style = Some(local(wb, id));
++                    }
++                }
++            }
++            wb.sheets[i] = Arc::new(new);
++        }
++
++        let mut touched = Vec::new();
++        for p in &self.cells {
++            if skip(&Key::Cell(p.sheet.clone(), p.at)) {
++                continue;
++            }
++            let Some(i) = index(wb, &p.sheet) else { continue };
++            let cell = p.cell.clone().map(|mut c| {
++                c.style = if c.style == StyleId::DEFAULT { c.style } else { local(wb, c.style) };
++                c
++            });
++            let sheet = Arc::make_mut(&mut wb.sheets[i]);
++            match cell {
++                Some(c) => sheet.cells.set(p.at, c),
++                None => {
++                    sheet.cells.remove(p.at);
++                }
++            }
++            touched.push((p.sheet.as_str(), p.at));
++        }
++
++        if let Some(order) = &self.order
++            && !skip(&Key::Order)
++        {
++            let rank = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
++            wb.sheets.sort_by_key(|s| rank(&s.name));
++        }
++
++        let book: Vec<_> = self.book.iter().filter(|(n, _)| !NOT_BOOK_SETTINGS.contains(&n.as_str()) && !skip(&Key::BookSetting(n.clone()))).collect();
++        if !book.is_empty() {
++            let mut map = json(&bare_book(wb));
++            for (name, value) in &book {
++                match value {
++                    Some(v) => map.insert(name.clone(), v.clone()),
++                    None => map.remove(name),
++                };
++            }
++            match serde_json::from_value::<Workbook>(Json::Object(map)) {
++                Ok(mut new) => {
++                    new.sheets = std::mem::take(&mut wb.sheets);
++                    new.styles = std::mem::take(&mut wb.styles);
++                    new.set_active_sheet(wb.active_sheet());
++                    new.view = wb.view;
++                    new.vba_project = wb.vba_project.take();
++                    new.macros = std::mem::take(&mut wb.macros);
++                    new.macros_read = Vec::new();
++                    new.macros_unread = wb.macros_unread.clone();
++                    new.preserved = wb.preserved.take();
++                    new.source_dir = wb.source_dir.take();
++                    new.csv_delimiter = wb.csv_delimiter;
++                    *wb = new;
++                }
++                Err(e) => log::warn!("live editing: workbook settings left out: {e}"),
++            }
++        }
++
++        touched.into_iter().filter_map(|(name, at)| Some((index(wb, name)?, at))).collect()
++    }
++
++    /// The edit as one or more payloads of at most about [`MAX_EDIT_BYTES`] each, with the objects
++    /// each changes. The parts keep the patch's order, so a new sheet comes before its cells.
++    pub fn encode(&self) -> Vec<(String, HashSet<Key>)> {
++        let mut parts = vec![Patch {
++            renames: self.renames.clone(),
++            removed: self.removed.clone(),
++            added: self.added.clone(),
++            order: self.order.clone(),
++            ..Patch::default()
++        }];
++        let mut size = bytes(&parts[0]);
++        for b in &self.book {
++            room(&mut parts, &mut size, bytes(b)).book.push(b.clone());
++        }
++        for s in &self.settings {
++            room(&mut parts, &mut size, bytes(s)).settings.push(s.clone());
++        }
++        for p in &self.cells {
++            room(&mut parts, &mut size, bytes(p)).cells.push(p.clone());
++        }
++        parts
++            .into_iter()
++            .filter(|p| !p.is_empty())
++            .filter_map(|mut p| {
++                let mut used = BTreeSet::new();
++                p.cells.iter().filter_map(|c| c.cell.as_ref()).for_each(|c| {
++                    used.insert(c.style.0);
++                });
++                p.settings.iter().filter(|s| s.name == "cols" || s.name == "rows").filter_map(|s| s.value.as_ref()).for_each(|v| line_styles(v, &mut used));
++                p.styles = used.into_iter().filter_map(|id| Some((id, self.styles.get(&id)?.clone()))).collect();
++                Some((serde_json::to_string(&p).ok()?, p.keys()))
++            })
++            .collect()
++    }
++
++    pub fn decode(payload: &str) -> Option<Patch> {
++        serde_json::from_str(payload).ok()
++    }
++}
++
++fn bytes<T: Serialize>(value: &T) -> usize {
++    serde_json::to_vec(value).map_or(0, |v| v.len())
++}
++
++/// The part with room for `n` more bytes: the last one, or a new one when it is full.
++fn room<'a>(parts: &'a mut Vec<Patch>, size: &mut usize, n: usize) -> &'a mut Patch {
++    // And the comma before it.
++    let n = n + 1;
++    if *size + n > MAX_EDIT_BYTES && parts.last().is_some_and(|p| !p.is_empty()) {
++        parts.push(Patch::default());
++        *size = 0;
++    }
++    *size += n;
++    if parts.is_empty() {
++        parts.push(Patch::default());
++    }
++    let last = parts.len() - 1;
++    &mut parts[last]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cell::Formula;
++    use gridcraft_core::Value;
++
++    fn book() -> Workbook {
++        let mut wb = Workbook::default();
++        if wb.sheets.is_empty() {
++            wb.sheets.push(Arc::new(Sheet::new("Sheet1")));
++        }
++        wb
++    }
++
++    fn at(row: u32, col: u32) -> CellRef {
++        CellRef::new(row, col)
++    }
++
++    /// `ours` and `theirs` start as copies of `base`, as two people's windows; `edit` is made in
++    /// theirs and arrives in ours.
++    fn round_trip(base: &Workbook, edit: impl FnOnce(&mut Workbook)) -> (Workbook, Workbook) {
++        let mut theirs = base.clone();
++        edit(&mut theirs);
++        let mut ours = base.clone();
++        for (payload, _) in Patch::diff(base, &theirs).encode() {
++            Patch::decode(&payload).expect("decodes").apply(&mut ours, &|_| false);
++        }
++        (ours, theirs)
++    }
++
++    fn cell(wb: &Workbook, sheet: &str, c: CellRef) -> Option<Cell> {
++        wb.sheets.iter().find(|s| s.name == sheet)?.cells.get(c).cloned()
++    }
++
++    #[test]
++    fn the_names_left_out_are_the_models_own() {
++        let sheet = serde_json::to_value(Sheet::new("x")).unwrap_or_default();
++        for name in PERSONAL_SHEET.iter().chain(NOT_SHEET_SETTINGS.iter()) {
++            assert!(sheet.get(*name).is_some(), "sheet has no `{name}`");
++        }
++        let wb = serde_json::to_value(book()).unwrap_or_default();
++        for name in ["sheets", "styles", "active_sheet"] {
++            assert!(wb.get(name).is_some(), "workbook has no `{name}`");
++        }
++    }
++
++    #[test]
++    fn a_typed_value_and_a_formula_arrive() {
++        let base = book();
++        let (ours, _) = round_trip(&base, |wb| {
++            let sh = Arc::make_mut(&mut wb.sheets[0]);
++            sh.cells.set(at(0, 0), Cell::value(Value::Number(2.0)));
++            sh.cells.set(at(0, 1), Cell { value: Value::Number(4.0), ..Cell::formula(Formula::new("=A1*2")) });
++        });
++        assert_eq!(cell(&ours, "Sheet1", at(0, 0)).map(|c| c.value), Some(Value::Number(2.0)));
++        assert_eq!(cell(&ours, "Sheet1", at(0, 1)).and_then(|c| c.formula).map(|f| f.text.clone()), Some("A1*2".into()));
++    }
++
++    #[test]
++    fn a_formulas_new_result_alone_is_no_change() {
++        let mut base = book();
++        Arc::make_mut(&mut base.sheets[0]).cells.set(at(0, 1), Cell::formula(Formula::new("=NOW()")));
++        let mut later = base.clone();
++        if let Some(c) = Arc::make_mut(&mut later.sheets[0]).cells.get_mut(at(0, 1)) {
++            c.value = Value::Number(46000.5);
++        }
++        assert!(Patch::diff(&base, &later).is_empty());
++    }
++
++    #[test]
++    fn styles_travel_by_value() {
++        let base = book();
++        let mut theirs = base.clone();
++        // Their copy numbers its styles differently from ours.
++        let _ = theirs.styles.intern(Style { num_fmt: crate::style::NumFmt::new("0.000"), ..Style::default() });
++        let bold = theirs.styles.intern(Style { font: crate::style::Font { bold: true, ..Default::default() }, ..Style::default() });
++        Arc::make_mut(&mut theirs.sheets[0]).cells.set(at(2, 2), Cell::styled(Value::Text("x".into()), bold));
++        let mut ours = base.clone();
++        for (payload, _) in Patch::diff(&base, &theirs).encode() {
++            Patch::decode(&payload).unwrap_or_default().apply(&mut ours, &|_| false);
++        }
++        let got = cell(&ours, "Sheet1", at(2, 2)).map(|c| c.style).unwrap_or_default();
++        assert!(ours.styles.get(got).font.bold);
++    }
++
++    #[test]
++    fn sheets_added_renamed_reordered_and_removed() {
++        let mut base = book();
++        base.sheets.push(Arc::new(Sheet::new("Costs")));
++        base.sheets.push(Arc::new(Sheet::new("Old")));
++        let (ours, theirs) = round_trip(&base, |wb| {
++            Arc::make_mut(&mut wb.sheets[1]).name = "Budget".into();
++            wb.sheets.remove(2);
++            let mut new = Sheet::new("Notes");
++            new.cells.set(at(0, 0), Cell::value(Value::Text("hi".into())));
++            new.tab_color = Some(crate::style::Color::rgb(255, 0, 0));
++            wb.sheets.insert(0, Arc::new(new));
++        });
++        let names = |wb: &Workbook| wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
++        assert_eq!(names(&ours), names(&theirs));
++        assert_eq!(cell(&ours, "Notes", at(0, 0)).map(|c| c.value), Some(Value::Text("hi".into())));
++        assert_eq!(ours.sheets[0].tab_color, theirs.sheets[0].tab_color);
++    }
++
++    #[test]
++    fn a_column_width_doesnt_send_the_cells_or_the_view() {
++        let mut base = book();
++        Arc::make_mut(&mut base.sheets[0]).cells.set(at(0, 0), Cell::value(Value::Number(1.0)));
++        let mut theirs = base.clone();
++        let sh = Arc::make_mut(&mut theirs.sheets[0]);
++        sh.cols.insert(3, crate::LineInfo { size: Some(120.0), custom: true, ..Default::default() });
++        sh.zoom = 150;
++        let patch = Patch::diff(&base, &theirs);
++        assert!(patch.cells.is_empty());
++        assert_eq!(patch.settings.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["cols"]);
++        let mut ours = base.clone();
++        patch.apply(&mut ours, &|_| false);
++        assert_eq!(ours.sheets[0].cols.get(&3).and_then(|l| l.size), Some(120.0));
++        assert_eq!(ours.sheets[0].zoom, base.sheets[0].zoom, "the zoom is each person's own");
++        assert_eq!(ours.sheets[0].cells.get(at(0, 0)).map(|c| c.value.clone()), Some(Value::Number(1.0)));
++    }
++
++    #[test]
++    fn what_skip_names_is_left_alone() {
++        let base = book();
++        let (ours, _) = {
++            let mut theirs = base.clone();
++            Arc::make_mut(&mut theirs.sheets[0]).cells.set(at(0, 0), Cell::value(Value::Number(9.0)));
++            Arc::make_mut(&mut theirs.sheets[0]).cells.set(at(1, 0), Cell::value(Value::Number(8.0)));
++            let mut ours = base.clone();
++            let mine = Key::Cell("Sheet1".into(), at(0, 0));
++            Patch::diff(&base, &theirs).apply(&mut ours, &|k| *k == mine);
++            (ours, theirs)
++        };
++        assert_eq!(cell(&ours, "Sheet1", at(0, 0)), None);
++        assert_eq!(cell(&ours, "Sheet1", at(1, 0)).map(|c| c.value), Some(Value::Number(8.0)));
++    }
++
++    #[test]
++    fn a_large_edit_is_split_in_order() {
++        let base = book();
++        let mut theirs = base.clone();
++        let mut new = Sheet::new("Big");
++        for r in 0..20_000 {
++            new.cells.set(at(r, 0), Cell::value(Value::Text(format!("row {r} with some text to fill it").into())));
++        }
++        theirs.sheets.push(Arc::new(new));
++        let parts = Patch::diff(&base, &theirs).encode();
++        assert!(parts.len() > 1);
++        assert!(parts.iter().all(|(p, _)| p.len() <= MAX_EDIT_BYTES + 512), "style table and brackets only");
++        let mut ours = base.clone();
++        for (payload, _) in &parts {
++            Patch::decode(payload).unwrap_or_default().apply(&mut ours, &|_| false);
++        }
++        assert_eq!(ours.sheets[1].cells.len(), 20_000);
++    }
++
++    #[test]
++    fn a_defined_name_arrives() {
++        let base = book();
++        let (ours, theirs) = round_trip(&base, |wb| {
++            wb.custom_lists.push(vec!["North".into(), "South".into()]);
++        });
++        assert_eq!(ours.custom_lists, theirs.custom_lists);
++        assert_eq!(ours.sheets.len(), theirs.sheets.len());
++    }
++}
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 9ee52a8..9906a91 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -6,6 +6,8 @@
+ 
+ pub mod b64;
+ pub mod cell;
++/// EASI live editing (EASW-647).
++pub mod collab;
+ mod cellmap;
+ pub mod features;
+ pub mod macros;
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 153b746..a4af27f 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -48,6 +48,8 @@ pub mod i18n;
+ pub mod icons;
+ pub mod keymap;
+ pub mod keytips;
++/// EASI live editing (EASW-647).
++pub mod live_edit;
+ pub mod macro_editor;
+ pub mod macro_ui;
+ pub mod objects;
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+new file mode 100644
+index 0000000..4d1b7a3
+--- /dev/null
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -0,0 +1,148 @@
++//! EASI live editing (EASW-647): the shared workbook and the room's edits.
++//!
++//! Once a frame, before the logic pass:
++//! - what changed in the shared workbook since it was last shared goes to the room as this
++//!   person's edits ([`Patch::diff`]);
++//! - the others' edits, in the room's order, are applied to it and to its undo steps
++//!   ([`gridcraft_engine::DocState::apply_live`]), except to what this person's own edits not yet
++//!   numbered changed: those come later in the order, so they win.
++//!
++//! Nothing is shared or applied while an undo group is open on the workbook or a macro is paused
++//! ([`gridcraft_engine::Session::live_doc`]): the others' edits wait, and this person's go when it
++//! ends. A cell being typed into isn't in the workbook until it is entered, so it goes then.
++
++use std::cell::RefCell;
++use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
++
++use easi_collab::Edit;
++use gridcraft_engine::Session;
++use gridcraft_engine::model::Workbook;
++use gridcraft_engine::model::collab::{Key, Patch};
++
++#[derive(Default)]
++struct Shared {
++    /// The shared workbook's uid and the workbook as last shared.
++    shadow: Option<(u64, Arc<Workbook>)>,
++    /// What each of this person's unnumbered edits changes, by edit id.
++    pending: HashMap<u64, HashSet<Key>>,
++}
++
++thread_local! {
++    static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
++}
++
++/// Shares this person's changes and applies the others'. `now` in seconds.
++pub fn sync(session: &mut Session, now: f64) {
++    SHARED.with(|shared| {
++        let shared = &mut *shared.borrow_mut();
++        easi_collab::with(|live| {
++            if !live.is_live() {
++                *shared = Shared::default();
++                return;
++            }
++            live.tick(now);
++            let active = session.doc().ok().map(|d| d.uid);
++            let Some(uid) = live.session_doc().or_else(|| active.filter(|uid| live.is_session_doc(*uid))) else { return };
++            let Some(doc) = session.live_doc(uid) else { return };
++            if shared.shadow.as_ref().is_none_or(|(u, _)| *u != uid) {
++                *shared = Shared { shadow: Some((uid, doc.wb.clone())), pending: HashMap::new() };
++            }
++            let Some((_, shadow)) = shared.shadow.as_mut() else { return };
++
++            if !Arc::ptr_eq(shadow, &doc.wb) {
++                for (payload, keys) in Patch::diff(shadow, &doc.wb).encode() {
++                    if let Some(id) = live.submit(payload) {
++                        shared.pending.insert(id, keys);
++                    }
++                }
++                *shadow = doc.wb.clone();
++            }
++
++            let mut applied = false;
++            for edit in live.take_edits() {
++                match edit {
++                    Edit::Mine { id, .. } => {
++                        shared.pending.remove(&id);
++                    }
++                    Edit::Dropped { id } => {
++                        log::warn!("live editing: the room refused edit {id}; the others don't have it");
++                        shared.pending.remove(&id);
++                    }
++                    Edit::Theirs { seq, payload } => match Patch::decode(&payload) {
++                        Some(patch) => {
++                            let pending = &shared.pending;
++                            doc.apply_live(&patch, &|key| pending.values().any(|keys| keys.contains(key)));
++                            applied = true;
++                        }
++                        None => log::warn!("live editing: edit {seq} is not a workbook edit; left out"),
++                    },
++                }
++            }
++            if applied {
++                *shadow = doc.wb.clone();
++            }
++        });
++    });
++    easi_collab::post();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::sync;
++    use easi_collab::{Out, Request};
++    use gridcraft_engine::core::{CellRef, Value};
++    use gridcraft_engine::Session;
++    use serde_json::json;
++
++    fn submitted() -> Vec<String> {
++        easi_collab::with(|live| live.take_outbox())
++            .into_iter()
++            .filter_map(|o| match o {
++                Out::Edits(Request::Submit { payload, .. }) => Some(payload),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn value(s: &Session, a: &str) -> Value {
++        s.doc().map(|d| d.wb.active().map(|sh| sh.value(CellRef::parse(a).unwrap_or_default())).unwrap_or_default()).unwrap_or_default()
++    }
++
++    #[test]
++    fn an_entered_cell_is_shared_and_the_others_edits_applied_and_recalculated() {
++        let mut s = Session::new();
++        s.new_workbook();
++        easi_collab::with(|live| {
++            live.apply("joined", &json!({ "connectionId": "me", "members": [{ "connectionId": "me" }, { "connectionId": "you" }], "seq": 0 }))
++        });
++        sync(&mut s, 0.0);
++        assert!(submitted().is_empty(), "joining shares nothing");
++
++        s.execute("cell.set", json!({"cell": "B1", "input": "=A1*2"})).unwrap_or_default();
++        sync(&mut s, 0.1);
++        let sent = submitted();
++        assert_eq!(sent.len(), 1, "the formula, as one edit");
++        assert!(sent[0].contains("A1*2"), "{}", sent[0]);
++
++        // Someone else types 21 into A1: it arrives as the room's edit 1, and B1 follows it.
++        let base = s.doc().map(|d| (*d.wb).clone()).unwrap_or_default();
++        let mut theirs = base.clone();
++        std::sync::Arc::make_mut(&mut theirs.sheets[0]).cells.set(CellRef::new(0, 0), gridcraft_engine::model::Cell::value(Value::Number(21.0)));
++        let (payload, _) = gridcraft_engine::model::collab::Patch::diff(&base, &theirs).encode().remove(0);
++        easi_collab::with(|live| live.apply("ops", &json!({ "seq": 1, "connectionId": "you", "payload": payload })));
++        sync(&mut s, 0.2);
++        assert_eq!(value(&s, "A1"), Value::Number(21.0));
++        assert_eq!(value(&s, "B1"), Value::Number(42.0), "their value reaches this person's formula");
++        assert!(submitted().is_empty(), "their edit and its recalculation aren't sent back");
++
++        // Undo takes back this person's formula only; their 21 stays.
++        s.execute("edit.undo", json!({})).unwrap_or_default();
++        assert_eq!(value(&s, "A1"), Value::Number(21.0));
++        assert_eq!(value(&s, "B1"), Value::Empty);
++        sync(&mut s, 0.3);
++        let sent = submitted();
++        assert_eq!(sent.len(), 1);
++        assert!(sent[0].contains("\"cell\":null"), "the undo clears B1 for the others: {}", sent[0]);
++    }
++}
