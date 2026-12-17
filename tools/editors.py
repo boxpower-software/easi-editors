@@ -36,6 +36,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path(os.environ.get("EASI_EDITORS_WORK", ROOT / "work"))
+# Our own crates, shared by every app: copied into each tree at crates/<name> (a workspace member
+# there) before the patches, which add them as dependencies. Not upstream code, so never rebranded.
+SHARED = ROOT / "shared"
 OUT = ROOT / "out"
 APPS = ["cadcraft", "wordcraft", "gridcraft", "pdfcraft", "deckcraft"]
 
@@ -158,6 +161,7 @@ def checkout(app: App, dest: Path) -> Path:
         shutil.rmtree(dest, ignore_errors=True)
     else:
         sys.exit(f"error: could not clone {url} at {app.tag}")
+    add_shared_crates(app, dest)
     patches = sorted((ROOT / "apps" / app.key / "patches").glob("*.patch"))
     for patch in patches:
         git(dest, "apply", "--whitespace=nowarn", str(patch))
@@ -165,6 +169,17 @@ def checkout(app: App, dest: Path) -> Path:
     git(dest, "add", "-A")
     git(dest, "commit", "-q", "--allow-empty", "-m", f"easi patches ({len(patches)})")
     return dest
+
+
+def add_shared_crates(app: App, tree: Path) -> None:
+    """Copies shared/<crate> into the tree at crates/<crate>. Committed with the patches, so a
+    checkout's own diff (a new patch) never holds them."""
+    for crate in sorted(p for p in SHARED.iterdir() if (p / "Cargo.toml").is_file()) if SHARED.is_dir() else []:
+        target = tree / "crates" / crate.name
+        if target.exists():
+            sys.exit(f"error: {app.key} already has crates/{crate.name}")
+        shutil.copytree(crate, target, ignore=shutil.ignore_patterns("target"))
+        print(f"[{app.key}] added shared crate {crate.name}")
 
 
 def rebase(app: App, old_tag: str | None, resume: bool) -> None:

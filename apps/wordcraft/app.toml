@@ -26,6 +26,10 @@ replace = [
 ]
 
 [tests]
-commands = ["cargo test --quiet -p wordcraft-ui-egui --lib"]
+commands = [
+  "cargo test --quiet -p wordcraft-ui-egui --lib",
+  # easi-editors' shared crate for live editing (shared/easi-collab).
+  "cargo test --quiet -p easi-collab",
+]
 # Fail on pristine upstream on a machine without ArtCraft's optional font packs.
 skip = ["rtl_template_titles_are_right_aligned", "interface_symbols_have_glyphs"]

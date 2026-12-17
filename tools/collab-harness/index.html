@@ -1,0 +1,169 @@
+<!doctype html>
+<!--
+  EASI: a stand-in for EASI's editor page, for trying live editing (EASW-647) locally.
+
+  It frames one editor (?host=parent), opens a small sample file in it, connects to the
+  collaboration service's editors hub and relays between the two exactly as EASI's page must:
+
+    hub event  (joined, memberJoined, memberLeft, presence, ops, saved)
+         →  frame  { type: "<app>:collab", event, data }   (joined gains `from`, below)
+    frame { type: "<app>:collab-presence", state }  →  hub.UpdatePresence(state)
+    frame { type: "<app>:collab-submit", id, baseSeq, payload }  →  hub.SubmitOps(baseSeq, payload)
+         →  frame  collab "submitted" { id, seq }, or "submitFailed" { id }
+    frame { type: "<app>:collab-since", afterSeq }  →  hub.OpsSince(afterSeq)
+         →  frame  collab "since" { resync, head, ops, more }
+    frame { type: "<app>:collab-applied", seq }  →  kept: the seq a save holds
+    every 30 s  →  hub.Heartbeat()
+
+  `from` on joined: where the opened file stands in the room's edits. The harness opens the same
+  sample every time, as version SAMPLE_VERSION: if the room's last save is that version, from its
+  throughSeq; with no save yet and nobody else in, this window records one (Saved) at the room's
+  latest; else the room's latest.
+
+  Query: ?app=cadcraft&hub=http://localhost:5051/editorshub&item=101&user=1&name=Ada
+  With a local collab service started without COLLAB_TOKEN_SECRET the hub takes the file and the
+  person from the query string; against a real one, pass &token=<editor-session token> instead.
+  See README.md in this folder.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EASI editors: live editing harness</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 6px 10px; background: #1f2937; color: #e5e7eb; display: flex; gap: 16px; }
+  #log { max-height: 90px; overflow: auto; margin: 0; padding: 4px 10px; background: #111827; color: #9ca3af; font: 11px ui-monospace, monospace; }
+  iframe { flex: 1; border: 0; width: 100%; }
+</style>
+<script src="signalr.min.js"></script>
+</head>
+<body>
+<header><strong>Live editing harness</strong><span id="who"></span><span id="status">starting…</span></header>
+<pre id="log"></pre>
+<iframe id="editor" title="editor"></iframe>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const app = q.get("app") || "cadcraft";
+const hubUrl = q.get("hub") || "http://localhost:5051/editorshub";
+const item = q.get("item") || "101";
+const user = q.get("user") || String(Math.floor(Math.random() * 1000));
+const name = q.get("name") || `Person ${user}`;
+const token = q.get("token");
+
+const frame = document.getElementById("editor");
+const SAMPLE_VERSION = 1;
+let applied = 0;
+const log = (line) => {
+  const el = document.getElementById("log");
+  el.textContent += `${new Date().toISOString().slice(11, 23)} ${line}\n`;
+  el.scrollTop = el.scrollHeight;
+};
+const status = (text) => (document.getElementById("status").textContent = text);
+document.getElementById("who").textContent = `${app} · file ${item} · ${name}`;
+
+// A small drawing to open: two lines and a circle in model space (DXF R12).
+const SAMPLES = {
+  cadcraft: {
+    name: "harness.dxf",
+    text: [
+      "0", "SECTION", "2", "ENTITIES",
+      "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "100", "21", "0", "31", "0",
+      "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "0", "21", "60", "31", "0",
+      "0", "CIRCLE", "8", "0", "10", "50", "20", "30", "30", "0", "40", "20",
+      "0", "ENDSEC", "0", "EOF", "",
+    ].join("\n"),
+  },
+};
+
+const post = (message, transfer = []) => frame.contentWindow.postMessage(message, location.origin, transfer);
+
+let hub = null;
+let relay = Promise.resolve();
+
+/** Where the opened sample stands in the room's edits (see the comment at the top). */
+async function startingPoint(joined) {
+  if (joined.saved && joined.saved.versionId === SAMPLE_VERSION) return joined.saved.throughSeq;
+  if (!joined.saved && joined.members.length === 1) {
+    await hub.invoke("Saved", SAMPLE_VERSION, joined.seq).catch((e) => log(`saved: ${e}`));
+  }
+  return joined.seq;
+}
+async function connectHub() {
+  const url = token ? hubUrl : `${hubUrl}?drive_item_id=${encodeURIComponent(item)}&user_id=${encodeURIComponent(user)}&name=${encodeURIComponent(name)}`;
+  hub = new signalR.HubConnectionBuilder()
+    .withUrl(url, { accessTokenFactory: token ? () => token : undefined, skipNegotiation: true, transport: signalR.HttpTransportType.WebSockets })
+    .withAutomaticReconnect()
+    .build();
+  for (const event of ["joined", "memberJoined", "memberLeft", "presence", "ops", "saved"]) {
+    // In order: nothing reaches the frame ahead of the `joined` it follows.
+    hub.on(event, (data) => {
+      relay = relay.then(async () => {
+        if (event !== "presence") log(`hub → ${event} ${JSON.stringify(data).slice(0, 160)}`);
+        if (event === "joined") data = { ...data, from: await startingPoint(data) };
+        post({ type: `${app}:collab`, event, data });
+      });
+    });
+  }
+  hub.onreconnecting(() => status("reconnecting…"));
+  hub.onreconnected(() => status("live"));
+  hub.onclose(() => status("closed"));
+  await hub.start();
+  status("live");
+  setInterval(() => hub.state === "Connected" && hub.invoke("Heartbeat").catch((e) => log(`heartbeat: ${e}`)), 30000);
+}
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.source !== frame.contentWindow) return;
+  const data = event.data || {};
+  switch (data.type) {
+    case `${app}:ready`: {
+      log(`frame → ready ${data.appVersion || ""}`);
+      post({ type: `${app}:host`, version: "1" });
+      const sample = SAMPLES[app];
+      if (sample) {
+        const bytes = new TextEncoder().encode(sample.text).buffer;
+        post({ type: `${app}:open`, name: sample.name, bytes }, [bytes]);
+      }
+      // The file first, then the room: the editor takes the document on screen as the shared one.
+      setTimeout(() => connectHub().catch((e) => { status("hub failed"); log(`hub: ${e}`); }), 500);
+      break;
+    }
+    case `${app}:collab-presence`:
+      if (hub && hub.state === "Connected" && typeof data.state === "string") {
+        hub.invoke("UpdatePresence", data.state).catch((e) => log(`presence: ${e}`));
+      }
+      break;
+    case `${app}:collab-submit`:
+      if (hub && hub.state === "Connected") {
+        hub.invoke("SubmitOps", data.baseSeq, data.payload)
+          .then((seq) => { log(`edit ${data.id} → seq ${seq} (${data.payload.length} chars)`); post({ type: `${app}:collab`, event: "submitted", data: { id: data.id, seq } }); })
+          .catch((e) => { log(`submit: ${e}`); post({ type: `${app}:collab`, event: "submitFailed", data: { id: data.id } }); });
+      } else {
+        post({ type: `${app}:collab`, event: "submitFailed", data: { id: data.id } });
+      }
+      break;
+    case `${app}:collab-since`:
+      if (hub && hub.state === "Connected") {
+        hub.invoke("OpsSince", data.afterSeq)
+          .then((page) => { log(`since ${data.afterSeq} → ${page.ops.length} edits${page.resync ? " (resync!)" : ""}`); post({ type: `${app}:collab`, event: "since", data: page }); })
+          .catch((e) => log(`since: ${e}`));
+      }
+      break;
+    case `${app}:collab-applied`:
+      applied = data.seq;
+      break;
+    case `${app}:dirty`:
+    case `${app}:save`:
+    case `${app}:failed`:
+      log(`frame → ${data.type.split(":")[1]}${data.error ? " " + data.error : ""}`);
+      break;
+  }
+});
+
+// A fresh copy of the editor's page every time: after a rebuild the browser may still hold the old one.
+frame.src = `../editors/${app}/index.html?host=parent&t=${Date.now()}`;
+</script>
+</body>
+</html>

@@ -28,6 +28,10 @@ replace = [
 [tests]
 commands = [
   "cargo test --quiet -p cadcraft-ui-egui --lib",
+  # easi-editors' shared crate for live editing (shared/easi-collab).
+  "cargo test --quiet -p easi-collab",
+  # The drawing's live edits (patch 0012-live-co-editing: doc/src/collab.rs).
+  "cargo test --quiet -p cadcraft-doc --lib collab",
   # craft-dwg (craft-libs since 0.21) with our craft-libs patches, from the checkout prepare made.
   "cargo test --quiet --manifest-path ../craft-libs/Cargo.toml -p craft-dwg",
   "cargo check --quiet -p cadcraft-io --target wasm32-unknown-unknown",

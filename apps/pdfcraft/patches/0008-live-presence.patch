@@ -1,0 +1,87 @@
+diff --git a/apps/pdfcraft-web/Cargo.toml b/apps/pdfcraft-web/Cargo.toml
+index bf4b463..237cc72 100644
+--- a/apps/pdfcraft-web/Cargo.toml
++++ b/apps/pdfcraft-web/Cargo.toml
+@@ -11,6 +11,8 @@ workspace = true
+ 
+ [dependencies]
+ pdfcraft-ui-egui = { workspace = true }
++# Live presence on the EASI editors hub (EASI patch 0008).
++easi-collab = { path = "../../crates/easi-collab" }
+ # The framework, through its facade (contract head), with the UI runtime the canvas is installed with.
+ craft = { workspace = true, features = ["automation", "platform-browser", "ui", "window"] }
+ # The host messages (storytold/craft-libs): one contract and one bridge for the web builds.
+diff --git a/apps/pdfcraft-web/src/main.rs b/apps/pdfcraft-web/src/main.rs
+index 6f5c79f..20f3a9d 100644
+--- a/apps/pdfcraft-web/src/main.rs
++++ b/apps/pdfcraft-web/src/main.rs
+@@ -85,6 +85,8 @@ fn main() {
+                         bridge.listen(opens.clone());
+                         app.host_save = Some(bridge.save_fn());
+                         bridge.listen_for_names(app.host_names.clone(), cc.egui_ctx.clone());
++                        // Live presence: the EASI page relays the editors hub (EASI patch 0008).
++                        easi_collab::connect("pdfcraft", &cc.egui_ctx);
+                         app.host_dirty = Some(bridge.dirty_fn());
+                         bridge.post_ready();
+                     } else if query_param("host").as_deref() == Some("parent") {
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index eb9102e..568a0da 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -13,6 +13,8 @@ workspace = true
+ # The framework facade with the crates the UI uses (owed by pdf-hub-w1, which owns this manifest).
+ craft = { workspace = true, features = ["ui", "ui-app","draw", "pages", "print", "review", "docpath", "font-catalog", "text", "text-font-picker", "text-find", "font-manager", "theme-store", "imaging", "window", "settings", "platform", "platform-clipboard", "atomic", "automation", "keymap", "menu", "quit", "web-host"] }
+ edit-session = { workspace = true }
++# Live presence on the EASI editors hub (EASI patch 0008).
++easi-collab = { path = "../easi-collab" }
+ craft-ui = { workspace = true }
+ # The menus: native on macOS, an egui bar elsewhere, from one definition (menus.rs).
+ craft-menu = { workspace = true }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index b6bbc52..daa225a 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -752,6 +752,8 @@ impl eframe::App for PdfCraftApp {
+     /// every open tab, keeps running; see `frame_guard`.
+     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+         self.begin_logic();
++        // What the EASI page relayed from the editors hub since the last frame (EASI patch 0008).
++        easi_collab::pump();
+         #[cfg(not(target_arch = "wasm32"))]
+         self.update_logic(ctx);
+         self.guarded_frame(ctx, |app| app.logic_unguarded(ctx));
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 2d06b03..4836ed3 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -1963,6 +1963,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
+             pointer,
+         );
+     }
++    live_presence(view, doc_id, rect, unobstructed, ui);
+     // Addresses written as plain text are found once per text layer that has arrived; the link parts read them.
+     if app.text_links {
+         for page in out.visible.clone() {
+@@ -2376,3 +2377,22 @@ mod tests;
+ pub(crate) use page_box_drag::PageBoxDrag;
+ pub(crate) mod page_menu;
+ pub(crate) mod page_select;
++
++/// The others on the EASI editors hub: their pointers on the pages and their avatars (EASI patch 0008). A pointer is
++/// `[page + u, v]` in normalised page coordinates, so it lands on the same spot whatever the zoom, scroll or rotation.
++fn live_presence(view: &DocView, doc: DocId, rect: Rect, unobstructed: bool, ui: &mut egui::Ui) {
++    let xforms = view.page_xforms();
++    let hover = if unobstructed { ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)) } else { None };
++    let pointer = hover.and_then(|p| {
++        let (page, xf) = xforms.iter().find(|(_, xf)| xf.rect.contains(p))?;
++        let (u, v) = xf.screen_to_norm(p);
++        Some([*page as f64 + f64::from(u.clamp(0.0, 0.999_9)), f64::from(v)])
++    });
++    easi_collab::Canvas { doc: doc.0, space: "pages", rect, pointer }.show(ui, |[x, v]| {
++        let page = x.floor();
++        xforms
++            .iter()
++            .find(|(p, _)| *p as f64 == page)
++            .map_or(Pos2::new(f32::NAN, f32::NAN), |(_, xf)| xf.norm_to_screen((x - page) as f32, v as f32))
++    });
++}
