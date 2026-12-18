@@ -1,0 +1,105 @@
+diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
+index b08ff50..bde43df 100644
+--- a/crates/engine/src/doc_state.rs
++++ b/crates/engine/src/doc_state.rs
+@@ -57,6 +57,9 @@ pub struct DocState {
+ 
+ static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
++/// EASI live editing (EASW-647): how many handles one person's band holds ([`DocState::live_band`]).
++pub const LIVE_BAND: u64 = 1 << 36;
++
+ impl DocState {
+     pub fn new(doc: Drawing, title: &str, path: Option<String>) -> Self {
+         let doc = Arc::new(doc);
+@@ -106,21 +109,32 @@ impl DocState {
+         self.revision += 1;
+     }
+ 
+-    /// EASI live editing (EASW-647): new handles from `band` up, in the drawing and in every undo
+-    /// and redo step, so people drawing at once never give out the same handle. An unchanged
+-    /// drawing stays unchanged.
++    /// EASI live editing (EASW-647): new handles from `band` up (a band is [`LIVE_BAND`]
++    /// handles), past any an object already holds there (a drawing saved in an earlier session
++    /// keeps them), in the drawing and in every undo and redo step, so people drawing at once
++    /// never give out the same handle. Nothing changes while the seed is in the band already; an
++    /// unchanged drawing stays unchanged.
+     pub fn live_band(&mut self, band: u64) {
+-        if self.doc.handseed >= band {
++        let end = band.saturating_add(LIVE_BAND);
++        let inside = |d: &Drawing| (band..end).contains(&d.handseed);
++        if inside(&self.doc) && self.undo.iter().chain(self.redo.iter()).all(|s| inside(&s.doc)) {
+             return;
+         }
+-        let clean = Arc::ptr_eq(&self.doc, &self.saved);
+-        Arc::make_mut(&mut self.doc).handseed = band;
+-        if clean {
+-            self.saved = self.doc.clone();
++        let past = |d: &Drawing| {
++            let spaces = std::iter::once(&d.model).chain(d.layouts.iter().map(|l| &l.entities)).chain(d.blocks.values().map(|b| &b.entities));
++            spaces.flat_map(|s| s.iter()).map(|e| e.handle.0).filter(|h| (band..end).contains(h)).max().map_or(band, |h| h + 1)
++        };
++        let seed = self.undo.iter().chain(self.redo.iter()).map(|s| past(&s.doc)).fold(past(&self.doc), u64::max);
++        if !inside(&self.doc) {
++            let clean = Arc::ptr_eq(&self.doc, &self.saved);
++            Arc::make_mut(&mut self.doc).handseed = seed;
++            if clean {
++                self.saved = self.doc.clone();
++            }
+         }
+         for snap in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+-            if snap.doc.handseed < band {
+-                Arc::make_mut(&mut snap.doc).handseed = band;
++            if !inside(&snap.doc) {
++                Arc::make_mut(&mut snap.doc).handseed = seed;
+             }
+         }
+     }
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 70b906d..ee53e5d 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -67,7 +67,7 @@ mod session;
+ mod settings;
+ mod view;
+ 
+-pub use doc_state::{DocState, Snapshot};
++pub use doc_state::{DocState, LIVE_BAND, Snapshot};
+ pub use error::{EngineError, Result};
+ pub use last_used::{LastUsed, LeaderOrder, LeaderType, MLeaderOptions};
+ pub use running::{PendingWindow, Running};
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+index b1b86d2..e979803 100644
+--- a/crates/ui-egui/src/live_edit.rs
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -153,6 +153,30 @@ mod tests {
+         assert!(submitted().is_empty(), "their edit isn't sent back");
+     }
+ 
++    #[test]
++    fn a_drawing_saved_in_an_earlier_session_never_gives_out_a_handle_twice() {
++        // The file holds a line at this person's band + 0x40 from last time, and its seed is above
++        // every band (the reader moves it past the file's highest handle).
++        let mut s = Session::new();
++        let mine = band("me-again");
++        {
++            let d = s.doc_mut().unwrap();
++            d.handseed = mine + 0x40;
++            d.add(&cadcraft_doc::Space::Model, cadcraft_doc::Common::default(), cadcraft_doc::EntityKind::Line(cadcraft_doc::Line { a: Default::default(), b: cadcraft_geom::Vec3::new(1.0, 1.0, 0.0) }))
++                .unwrap_or_default();
++            d.handseed = mine + 5 * cadcraft_engine::LIVE_BAND;
++        }
++        let st = s.state_mut().unwrap();
++        st.saved = st.doc.clone();
++        easi_collab::with(|live| {
++            live.apply("joined", &json!({ "connectionId": "me-again", "members": [{ "connectionId": "me-again" }, { "connectionId": "you" }], "seq": 0 }))
++        });
++        sync(&mut s, 0.0);
++        let st = s.state().unwrap();
++        assert_eq!(st.doc.handseed, mine + 0x41, "past the handle the file already has in the band");
++        assert!(std::sync::Arc::ptr_eq(&st.doc, &st.saved), "choosing the band changes nothing to save");
++    }
++
+     #[test]
+     fn bands_are_apart_and_below_the_reserved_handles() {
+         let (a, b) = (band("conn-a"), band("conn-b"));

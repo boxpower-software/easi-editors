@@ -16,6 +16,8 @@ replace = []
 [tests]
 commands = [
   "cargo test --quiet -p deckcraft-ui-egui --lib",
+  # EASI live editing (EASW-647): edits between copies of a presentation.
+  "cargo test --quiet -p deckcraft-engine --lib collab",
   # easi-editors' shared crate for live editing (shared/easi-collab).
   "cargo test --quiet -p easi-collab",
 ]
