@@ -118,6 +118,19 @@ impl Presence {
     }
 }
 
+/// What to apply this frame of what the host sent: everything up to a `joined`, which waits in
+/// `held` for the next frame, with all after it. The host sends the file, then joins, but the app
+/// opens the file later in the frame than it hears the room. In a slow or background tab both
+/// arrive in one frame, and the session would be for the empty document the file replaces.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn due(held: &mut Vec<(String, Value)>, mut arrived: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    let mut now = std::mem::take(held);
+    let joined = arrived.iter().position(|(name, _)| name == "joined").unwrap_or(arrived.len());
+    *held = arrived.split_off(joined);
+    now.append(&mut arrived);
+    now
+}
+
 /// The room as this editor knows it.
 #[derive(Debug, Default)]
 pub struct Live {
@@ -135,6 +148,8 @@ pub struct Live {
     /// Presence states for the host, taken by the bridge.
     outbox: Vec<String>,
     edits: edits::Edits,
+    /// Where the opened file stood in the room's edits when it was joined, and the room's latest.
+    range: Option<(u64, u64)>,
 }
 
 impl Live {
@@ -178,6 +193,7 @@ impl Live {
                 // latest edit.
                 let head = data.get("seq").and_then(Value::as_u64).unwrap_or_default();
                 let from = data.get("from").and_then(Value::as_u64).unwrap_or(head);
+                self.range = Some((from.min(head), head));
                 self.edits.joined(from.min(head), head);
             }
             "memberJoined" => {
@@ -215,6 +231,11 @@ impl Live {
     /// The session's document, once one is bound ([`Live::is_session_doc`]).
     pub fn session_doc(&self) -> Option<u64> {
         self.doc.filter(|_| self.is_live())
+    }
+
+    /// At the last join: the last edit the opened file held, and the room's latest.
+    pub fn joined_range(&self) -> Option<(u64, u64)> {
+        self.range.filter(|_| self.is_live())
     }
 
     /// Every edit through this number is applied; `None` outside a session.

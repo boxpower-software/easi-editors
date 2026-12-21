@@ -83,6 +83,8 @@ const SAMPLES = {
   deckcraft: { name: "harness.pptx", url: "harness.pptx" },
   // Three pages of text (a report, a checklist, costs), served next to this page.
   pdfcraft: { name: "harness.pdf", url: "harness.pdf" },
+  // A heading, two paragraphs and a small table, served next to this page.
+  wordcraft: { name: "harness.docx", url: "harness.docx" },
 };
 
 const post = (message, transfer = []) => frame.contentWindow.postMessage(message, location.origin, transfer);

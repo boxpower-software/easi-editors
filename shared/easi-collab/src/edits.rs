@@ -236,10 +236,6 @@ impl Edits {
         if self.waiting.is_empty() {
             self.gap_since = None;
         }
-        if self.told != Some(applied) {
-            self.told = Some(applied);
-            self.requests.push(Request::Applied { seq: applied });
-        }
     }
 
     fn ask(&mut self, after: u64, now: Option<f64>) {
@@ -262,7 +258,15 @@ impl Edits {
         }
     }
 
+    /// The edits to apply now. Only from here on does the host hear they are in the document: an
+    /// editor busy with a drag takes them later, and a save meanwhile doesn't hold them.
     pub(crate) fn take(&mut self) -> Vec<Edit> {
+        if self.told != self.applied
+            && let Some(seq) = self.applied
+        {
+            self.told = Some(seq);
+            self.requests.push(Request::Applied { seq });
+        }
         std::mem::take(&mut self.ready)
     }
 

@@ -12,6 +12,7 @@ use web_sys::js_sys;
 
 struct Host {
     app: &'static str,
+    ctx: egui::Context,
     parent: web_sys::Window,
     origin: String,
 }
@@ -19,6 +20,7 @@ struct Host {
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static INBOX: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
+    static HELD: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Listens for the host's `<app>:collab` messages. Does nothing unless the page was opened with
@@ -31,7 +33,7 @@ pub fn connect(app: &'static str, ctx: &egui::Context) {
         return;
     }
     let kind = format!("{app}:collab");
-    let (from, ctx, want) = (parent.clone(), ctx.clone(), origin.clone());
+    let (from, repaint, want) = (parent.clone(), ctx.clone(), origin.clone());
     let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
         if event.origin() != want || !event.source().is_some_and(|s| js_sys::Object::is(&s, &from)) {
             return;
@@ -49,17 +51,24 @@ pub fn connect(app: &'static str, ctx: &egui::Context) {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null);
         INBOX.with(|inbox| inbox.borrow_mut().push((name, payload)));
-        ctx.request_repaint();
+        repaint.request_repaint();
     });
     if window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
         on_message.forget();
-        HOST.with(|host| *host.borrow_mut() = Some(Host { app, parent, origin }));
+        HOST.with(|host| *host.borrow_mut() = Some(Host { app, ctx: ctx.clone(), parent, origin }));
     }
 }
 
 /// Applies what the host sent, in order.
 pub(crate) fn pump() {
-    let events = INBOX.with(|inbox| std::mem::take(&mut *inbox.borrow_mut()));
+    let arrived = INBOX.with(|inbox| std::mem::take(&mut *inbox.borrow_mut()));
+    let (events, held) = HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        (crate::due(&mut held, arrived), !held.is_empty())
+    });
+    if held {
+        HOST.with(|host| host.borrow().iter().for_each(|h| h.ctx.request_repaint()));
+    }
     if events.is_empty() {
         return;
     }

@@ -37,6 +37,7 @@ The page opens the file before it joins the room, because the editor takes the d
    srv/harness/signalr.min.js
    srv/harness/harness.pptx      (Slides' sample, from this folder)
    srv/harness/harness.pdf       (PDF's sample, from this folder)
+   srv/harness/harness.docx      (Word's sample, from this folder)
    srv/editors/cadcraft/…
    ```
 
