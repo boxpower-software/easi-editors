@@ -1,0 +1,228 @@
+diff --git a/crates/pdf/src/cos/document.rs b/crates/pdf/src/cos/document.rs
+index 10ca0156c..242de0785 100644
+--- a/crates/pdf/src/cos/document.rs
++++ b/crates/pdf/src/cos/document.rs
+@@ -67,6 +67,9 @@ pub struct Document {
+     stream_limit: usize,
+     overlay: BTreeMap<u32, Slot>,
+     next_num: u32,
++    /// Where new objects take their numbers from, when not from `next_num`; see
++    /// [`Self::set_add_from`].
++    add_from: Option<u32>,
+     /// Position of the `%PDF-` header (some files have junk before it).
+     header_offset: usize,
+     version: String,
+diff --git a/crates/pdf/src/cos/document/objects.rs b/crates/pdf/src/cos/document/objects.rs
+index 12bc69f17..5dd8e480b 100644
+--- a/crates/pdf/src/cos/document/objects.rs
++++ b/crates/pdf/src/cos/document/objects.rs
+@@ -974,14 +974,30 @@ impl Document {
+     /// Find a never-used number, retaining the high-water mark for incremental /Size.
+     /// Exhausted hints fall back to gaps without replacing source or overlay objects.
+     fn allocate_num(&mut self) -> u32 {
+-        let mut num = if self.next_num == u32::MAX { 1 } else { self.next_num.max(1) };
++        let hint = self.add_from.unwrap_or(self.next_num);
++        let mut num = if hint == u32::MAX { 1 } else { hint.max(1) };
+         while self.entries.lookup(num, &self.data).is_some() || self.overlay.contains_key(&num) {
+             num = if num == u32::MAX - 1 { 1 } else { num + 1 };
+         }
+         self.next_num = self.next_num.max(num.saturating_add(1));
++        if self.add_from.is_some() {
++            self.add_from = Some(num.saturating_add(1));
++        }
+         num
+     }
+ 
++    /// EASI live editing (EASW-647): new objects take the first free number from `num` up,
++    /// instead of the one after the highest in use, so people editing copies of one file at once
++    /// never give two objects the same number. `None` goes back to that.
++    pub fn set_add_from(&mut self, num: Option<u32>) {
++        self.add_from = num;
++    }
++
++    /// The number [`Self::add`] tries next, when [`Self::set_add_from`] chose where to start.
++    pub fn add_from(&self) -> Option<u32> {
++        self.add_from
++    }
++
+     /// Delete an object (its number becomes free with the next generation).
+     pub fn free(&mut self, r: ObjRef) {
+         self.overlay.insert(r.num, Slot::Freed(r.generation.saturating_add(1)));
+diff --git a/crates/pdf/src/cos/document/open.rs b/crates/pdf/src/cos/document/open.rs
+index 03c427f8b..e57d2ef60 100644
+--- a/crates/pdf/src/cos/document/open.rs
++++ b/crates/pdf/src/cos/document/open.rs
+@@ -30,6 +30,7 @@ impl Document {
+             stream_limit: crate::cos::object::MAX_DECODED,
+             overlay: BTreeMap::new(),
+             next_num: 1,
++            add_from: None,
+             header_offset: 0,
+             version: "1.7".into(),
+             security: None,
+@@ -120,6 +121,7 @@ impl Document {
+             stream_limit: stream_limit.min(crate::cos::object::MAX_DECODED),
+             overlay: BTreeMap::new(),
+             next_num: 1,
++            add_from: None,
+             header_offset,
+             version,
+             security: None,
+diff --git a/crates/pdf/src/cos/writer.rs b/crates/pdf/src/cos/writer.rs
+index 8ebe8081d..3dccd23de 100644
+--- a/crates/pdf/src/cos/writer.rs
++++ b/crates/pdf/src/cos/writer.rs
+@@ -246,11 +246,16 @@ pub struct SaveOptions {
+     /// Without it, fresh entropy from the host (the operating system on native targets, the
+     /// browser on WebAssembly) is mixed in.
+     pub id_entropy: Option<[u8; 16]>,
++    /// EASI live editing (EASW-647): full saves keep every object's number and generation, so
++    /// the others' edits, which name objects by number, still mean the same in the saved file.
++    /// Objects nothing refers to are left out as in any full save. Objects are not packed into
++    /// object streams, whose own numbers could be ones someone else is about to use.
++    pub keep_numbers: bool,
+ }
+ 
+ impl Default for SaveOptions {
+     fn default() -> Self {
+-        Self { mod_date: None, id_seed: 0x5052_494E_5443_5241, object_streams: true, drop_unlinked: false, id_entropy: None }
++        Self { mod_date: None, id_seed: 0x5052_494E_5443_5241, object_streams: true, drop_unlinked: false, id_entropy: None, keep_numbers: false }
+     }
+ }
+ 
+@@ -424,6 +429,9 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
+         return Err(CosError::ReadOnlyLimit);
+     }
+     keyless_check(doc)?;
++    if opts.keep_numbers {
++        return write_full_keeping_numbers(doc, opts);
++    }
+     // Renumbering breaks a key that mixes in the object number.
+     if doc.security().is_some_and(|h| !h.has_key() && !h.survives_renumbering()) {
+         return Err(CosError::Security(
+@@ -526,6 +534,60 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
+     Ok(out)
+ }
+ 
++/// [`write_full`] with [`SaveOptions::keep_numbers`]: the reachable objects under the numbers they
++/// have, then a cross-reference stream (its `/Index` skips the numbers nothing uses).
++fn write_full_keeping_numbers(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosError> {
++    let mut reader = doc.object_reader();
++    stamp_mod_date(&mut reader.document, opts);
++    let trailer_in = reader.document.trailer().clone();
++    let (map, order, mut kept) = full_save_order(&mut reader, &trailer_in, true)?;
++    let version = reader.document.version().chars().take(3).collect::<String>();
++    let version = if version.as_str() < "1.5" { "1.5".to_string() } else { version };
++    let mut out = Vec::new();
++    let _ = writeln!(out, "%PDF-{version}");
++    out.extend_from_slice(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
++    let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
++    for (i, (r, is_stream)) in order.iter().enumerate() {
++        let o = written_object(&mut reader, *r, *is_stream, kept[i].take())?;
++        let document = &reader.document;
++        if document.encryption_changed()
++            && let Object::Stream(s) = &*o
++            && document.security().is_some_and(|h| h.has_key() && defines_unsupported(h))
++            && document.reads_as_stored(s)
++        {
++            return Err(unsupported_stream());
++        }
++        let o = one_generation(&prepared(document, r.num, r.num, r.generation, &o), &map, document);
++        rows.insert(r.num, Row::InFile(out.len() as u64, r.generation));
++        write_indirect(r.num, r.generation, &o, &mut out);
++    }
++    let same: HashMap<ObjRef, u32> = map.keys().map(|r| (*r, r.num)).collect();
++    let trailer = full_save_trailer(&reader.document, &trailer_in, &same, opts, &out);
++    let live = |r: &ObjRef| Object::Ref(ObjRef::new(r.num, reader.document.generation(r.num)));
++    let mut trailer: Dict = trailer.iter().map(|(k, v)| (k.clone(), map_refs(v, &live))).collect();
++    // Past every number handed out, as an incremental save's.
++    let size = reader.document.next_num().max(trailer_in.int(b"Size").map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32));
++    write_xref_stream(&mut out, 0, &mut trailer, rows, size);
++    out.shrink_to_fit();
++    Ok(out)
++}
++
++/// `o` with the references that name a live slot by a damaged file's other generation using the
++/// one it is written with. Every other reference stays, those to nothing included.
++fn one_generation(o: &Object, live: &HashMap<ObjRef, u32>, doc: &Document) -> Object {
++    map_refs(o, &|r| Object::Ref(if live.contains_key(r) { ObjRef::new(r.num, doc.generation(r.num)) } else { *r }))
++}
++
++fn map_refs(o: &Object, f: &impl Fn(&ObjRef) -> Object) -> Object {
++    match o {
++        Object::Ref(r) => f(r),
++        Object::Array(a) => Object::Array(a.iter().map(|x| map_refs(x, f)).collect()),
++        Object::Dict(d) => Object::Dict(d.iter().map(|(k, v)| (k.clone(), map_refs(v, f))).collect()),
++        Object::Stream(s) => Object::Stream(Stream { dict: s.dict.iter().map(|(k, v)| (k.clone(), map_refs(v, f))).collect(), raw: s.raw.clone() }),
++        other => other.clone(),
++    }
++}
++
+ /// What `write_full` keeps of the objects it parsed while numbering them, measured with
+ /// [`held_bytes`] (the parsed tree and any data that is not a view into the file). Beyond the
+ /// budget objects are read again when written, which bounds the memory of a save of a huge
+diff --git a/crates/pdf/tests/cos/writer.rs b/crates/pdf/tests/cos/writer.rs
+index b337d1180..f358125b0 100644
+--- a/crates/pdf/tests/cos/writer.rs
++++ b/crates/pdf/tests/cos/writer.rs
+@@ -620,3 +620,60 @@ fn document_parts_and_structure_namespaces_survive_full_and_incremental_saves()
+     assert!(reopened.repair_log().is_empty(), "{:?}", reopened.repair_log());
+     assert_dpart_and_namespaces(&reopened);
+ }
++
++/// EASI live editing (EASW-647): a full save that keeps the numbers.
++#[test]
++fn a_full_save_can_keep_the_numbers_and_still_leaves_out_what_nothing_uses() {
++    let mut doc = Document::open(Arc::new(fixture())).unwrap();
++    doc.set_add_from(Some(1_500_000));
++    let far = doc.add(Object::Stream(Stream::flate(Dict::new(), b"BT /F1 9 Tf (far) Tj ET")));
++    assert_eq!(far.num, 1_500_000);
++    assert_eq!(doc.add_from(), Some(1_500_001));
++    doc.update_dict(ObjRef::new(4, 0), |d| d.set(b"Contents".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(5, 0)), Object::Ref(far)])))
++        .unwrap();
++    // Page 2 leaves the tree: it must not be in the file.
++    doc.update_dict(ObjRef::new(2, 0), |d| {
++        let kids = [4, 8, 10].map(|n| Object::Ref(ObjRef::new(n, 0))).to_vec();
++        d.set(b"Kids".to_vec(), Object::Array(kids));
++        d.set(b"Count".to_vec(), Object::Int(3));
++    })
++    .unwrap();
++    doc.require_full_save();
++    let opts = SaveOptions { keep_numbers: true, ..SaveOptions::default() };
++    let bytes = write_incremental(&doc, &opts).unwrap();
++    assert!(!String::from_utf8_lossy(&bytes).contains("(Page 2)"), "a full save drops the deleted page");
++    let back = Document::open(Arc::new(bytes.clone())).unwrap();
++    assert!(!back.reconstructed(), "a sound cross-reference stream");
++    for num in [1, 2, 3, 4, 5, 8, 9, 10, 11, far.num] {
++        let r = ObjRef::new(num, 0);
++        let (was, is) = (doc.get(r), back.get(r));
++        assert_eq!(was.as_dict().map(|d| d.get(b"Type").cloned()), is.as_dict().map(|d| d.get(b"Type").cloned()), "object {num}");
++        assert_ne!(*is, Object::Null, "object {num}");
++    }
++    assert_eq!(*back.get(ObjRef::new(6, 0)), Object::Null);
++    assert_eq!(title(&back), title(&doc));
++    assert_eq!(hayro_pages(&bytes), 3);
++    // The next save appends to it.
++    let mut again = back.clone();
++    again.set_add_from(Some(1_700_000));
++    let note = again.add(Object::Int(7));
++    again.update_dict(ObjRef::new(1, 0), |d| d.set(b"Note".to_vec(), Object::Ref(note))).unwrap();
++    let bytes = write_incremental(&again, &opts).unwrap();
++    assert_eq!(*Document::open(Arc::new(bytes.clone())).unwrap().get(note), Object::Int(7));
++    assert_eq!(hayro_pages(&bytes), 3);
++}
++
++#[test]
++fn a_full_save_that_keeps_the_numbers_keeps_generations_and_encryption() {
++    let mut doc = Document::open(Arc::new(fixture())).unwrap();
++    doc.free(ObjRef::new(11, 0));
++    doc.set(ObjRef::new(11, 1), Object::Stream(Stream::flate(Dict::new(), b"BT /F1 9 Tf (again) Tj ET")));
++    doc.update_dict(ObjRef::new(10, 0), |d| d.set(b"Contents".to_vec(), Object::Ref(ObjRef::new(11, 1)))).unwrap();
++    doc.require_full_save();
++    let opts = SaveOptions { keep_numbers: true, ..SaveOptions::default() };
++    let bytes = write_incremental(&doc, &opts).unwrap();
++    let back = Document::open(Arc::new(bytes.clone())).unwrap();
++    let Object::Stream(s) = &*back.get(ObjRef::new(11, 1)) else { panic!("the reused number") };
++    assert_eq!(s.decoded().unwrap(), b"BT /F1 9 Tf (again) Tj ET");
++    assert_eq!(hayro_pages(&bytes), 4);
++}
