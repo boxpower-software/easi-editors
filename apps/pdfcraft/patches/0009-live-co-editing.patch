@@ -1,0 +1,2927 @@
+diff --git a/crates/engine/Cargo.toml b/crates/engine/Cargo.toml
+index 915c863..23aa881 100644
+--- a/crates/engine/Cargo.toml
++++ b/crates/engine/Cargo.toml
+@@ -39,6 +39,8 @@ pdfcraft-create = { workspace = true }
+ pdfcraft-model = { workspace = true }
+ pdfcraft-geom = { workspace = true }
+ thiserror = { workspace = true }
++# Already in the graph; the data of a stream in an edit for the others in a room (`collab`).
++base64 = "0.23"
+ # Already in the graph (url and idna through webbrowser, icu_properties through boa): they show
+ # the host of a document's link the way the browser reads it (links::display_host).
+ url = "2.5"
+diff --git a/crates/engine/src/collab.rs b/crates/engine/src/collab.rs
+new file mode 100644
+index 0000000..fdd29ca
+--- /dev/null
++++ b/crates/engine/src/collab.rs
+@@ -0,0 +1,1372 @@
++//! EASI live editing (EASW-647): a PDF's changes as edits for the others in the room.
++//!
++//! A PDF is a graph of numbered objects, and everyone in a room starts from the same file, so an
++//! edit names what changed by object number: an object put in whole, or the entries of a
++//! dictionary that changed. Three things people change at once in one object are merged rather
++//! than replaced:
++//! - lists of objects (a page's comments and contents, the pages, a form's fields): what was
++//!   added goes in after its neighbour, what was removed comes out;
++//! - the text of a content stream: only the stretch that changed is replaced, found again by
++//!   what surrounds it;
++//! - a page tree's `/Count`, which is worked out from the pages.
++//!
++//! For anything else the edit numbered later by the room wins.
++//!
++//! **Same document for everyone.** Each copy keeps the state the room agreed on (`Live::base`:
++//! every numbered edit, in the room's order) and this person's edits the room hasn't numbered yet.
++//! Someone else's edit goes into the agreed state, and the document becomes that state with this
++//! person's own edits on top. Once everything is numbered all copies have run the same edits in
++//! the same order. The others' edits also go into every undo step, so Undo takes back only this
++//! person's changes.
++//!
++//! **Numbers.** New objects are numbered from a band of the person's own ([`band`]), and a full
++//! save keeps the numbers (`SaveOptions::keep_numbers`), so an edit means the same in a copy
++//! opened from a file saved during the session.
++//!
++//! **What must not come back.** Deleting pages and applying redactions make the next save a full
++//! one, so earlier revisions don't keep what was removed. The others' next save has to be full
++//! too, or their copy of the file would still hold it: the edit says so ([`Item::Rewrite`]).
++//!
++//! Security and signatures can't travel this way (an edit is not a file), so they wait until this
++//! person is alone in the room, and so does Revert, which would throw away the others' edits.
++
++use std::borrow::Cow;
++use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
++use std::sync::Arc;
++
++use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD as BASE64;
++use pdfcraft_content::{Op, Pieces};
++use pdfcraft_cos::{Dict, Document as Cos, Lexer, Name, ObjRef, Object, PdfString, Stream, reachable_objects, serialize};
++
++use crate::history::Scope;
++use crate::{DocId, Document, Edit, EditError, Session, guard, writable};
++
++/// Bytes one edit may hold; the editors hub takes up to 256 KiB.
++pub const MAX_EDIT_BYTES: usize = 200 * 1024;
++/// Bytes of an object too big for one edit per piece: 160 KiB once in base64.
++const PIECE: usize = 120 * 1024;
++/// The largest content stream compared by its text rather than replaced whole.
++const MAX_MERGED: usize = 4 << 20;
++/// Bytes around a changed stretch of a content stream that say where it is.
++const AROUND: usize = 48;
++
++/// Bands of new object numbers: 352 of 8,192 from 2^20. All of them are below 4,194,304, the
++/// highest number PDFium (Chrome) reads, with room above for what saves add.
++const BAND_FROM: u32 = 1 << 20;
++const BAND: u32 = 1 << 13;
++const BANDS: u32 = 352;
++
++/// Where this person's new objects are numbered from, picked by their connection to the room.
++/// `before_me` are the connections already there when they joined: no two people in a room at
++/// once get one band.
++pub fn band<'a>(me: &str, before_me: impl IntoIterator<Item = &'a str>) -> u32 {
++    let slot = |connection: &str| {
++        let hash = connection.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
++        u32::try_from(hash % u64::from(BANDS)).unwrap_or_default()
++    };
++    let taken: HashSet<u32> = before_me.into_iter().map(slot).collect();
++    let mine = slot(me);
++    let free = (0..BANDS).map(|i| (mine + i) % BANDS).find(|s| !taken.contains(s)).unwrap_or(mine);
++    BAND_FROM + free * BAND
++}
++
++/// One change to a dictionary's entry, a list or a content stream inside an object.
++#[derive(Clone, Debug, PartialEq)]
++struct Step {
++    /// The entries that lead to it; empty for the object itself.
++    path: Vec<Name>,
++    what: What,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++enum What {
++    Set(Object),
++    Remove,
++    /// A dictionary that was an object of its own, shared by whatever named it, is a copy here.
++    Copy,
++    /// A list of references: what came out, and what went in after which neighbour (`None`: at
++    /// the start).
++    List {
++        removed: Vec<ObjRef>,
++        added: Vec<(ObjRef, Option<ObjRef>)>,
++    },
++    /// A stretch of the decoded content stream at `at`: `old` between `before` and `after`
++    /// becomes `new`.
++    Text {
++        at: usize,
++        before: Vec<u8>,
++        old: Vec<u8>,
++        after: Vec<u8>,
++        new: Vec<u8>,
++    },
++}
++
++/// One thing an edit changes.
++#[derive(Clone, Debug, PartialEq)]
++enum Item {
++    Whole(ObjRef, Object),
++    Change(ObjRef, Vec<Step>),
++    Free(ObjRef),
++    Trailer(Vec<Step>),
++    /// The next save must be a full one (with a new file identifier, for a redaction).
++    Rewrite {
++        new_id: bool,
++    },
++}
++
++/// What one of the room's edits does to a document.
++#[derive(Clone, Debug, Default, PartialEq)]
++struct Patch(Vec<Item>);
++
++/// An edit in the room's order, for [`Session::live_receive`].
++#[derive(Clone, Debug, PartialEq)]
++pub enum LiveEdit {
++    /// Someone else's.
++    Theirs(String),
++    /// This person's edit with this id, now numbered.
++    Mine(u64),
++    /// This person's edit with this id, refused by the room: nobody else has it, so it goes.
++    Dropped(u64),
++}
++
++/// A document's part in a room.
++pub(crate) struct Live {
++    /// What the room agreed on: every numbered edit, in order.
++    base: Cos,
++    /// The document as last compared, with this person's changes up to then in `unsent` or sent.
++    shown: Cos,
++    shown_generation: u64,
++    unsent: Vec<Item>,
++    /// Sent and not numbered yet, oldest first.
++    pending: Vec<(u64, Patch)>,
++    /// Objects arriving in pieces, by the name the sender gave them.
++    arriving: HashMap<Vec<u8>, Vec<u8>>,
++    /// Objects something stopped referring to during the session, or that may never have been
++    /// linked. Linked (again), one is sent whole unless the document used it all along: a copy
++    /// opened since, from a file saved without it, doesn't have it.
++    unlinked: HashSet<u32>,
++    /// The number the next new object tries.
++    pub(crate) add_from: u32,
++    /// Names the objects sent in pieces.
++    first: u32,
++    pieces: u32,
++    /// Someone else is in the room.
++    others: bool,
++}
++
++// ── reading objects ─────────────────────────────────────────────────────────────────────────
++
++fn current(doc: &Cos, num: u32) -> Arc<Object> {
++    doc.get(ObjRef::new(num, doc.generation(num)))
++}
++
++fn bytes_of(o: &Object) -> Vec<u8> {
++    let mut out = Vec::new();
++    serialize(o, &mut out);
++    out
++}
++
++/// The same as written to a file: a whole number is one however it is held, for example.
++fn same(a: &Object, b: &Object) -> bool {
++    a == b || bytes_of(a) == bytes_of(b)
++}
++
++fn refs(o: &Object, f: &mut impl FnMut(ObjRef)) {
++    match o {
++        Object::Ref(r) => f(*r),
++        Object::Array(a) => a.iter().for_each(|x| refs(x, f)),
++        Object::Dict(d) => d.iter().for_each(|(_, v)| refs(v, f)),
++        Object::Stream(s) => s.dict.iter().for_each(|(_, v)| refs(v, f)),
++        _ => {}
++    }
++}
++
++fn numbers(o: &Object) -> HashSet<u32> {
++    let mut out = HashSet::new();
++    refs(o, &mut |r| {
++        out.insert(r.num);
++    });
++    out
++}
++
++/// A page, a node of the page tree, or the document itself.
++fn is_page(o: &Object) -> bool {
++    o.as_dict().is_some_and(|d| matches!(d.name(b"Type"), Some(b"Page" | b"Pages" | b"Catalog")))
++}
++
++/// `nums` and everything only they lead to, and possibly some of what others lead to as well: up
++/// to the pages, which everything on a page points back at.
++fn with_parts(doc: &Cos, nums: &HashSet<u32>) -> HashSet<u32> {
++    let mut out = nums.clone();
++    let mut look: Vec<u32> = nums.iter().copied().collect();
++    while let Some(num) = look.pop() {
++        for r in numbers(&current(doc, num)) {
++            if !out.contains(&r) && !is_page(&current(doc, r)) {
++                out.insert(r);
++                look.push(r);
++            }
++        }
++    }
++    out
++}
++
++/// Entries of the trailer that belong to one file's own bytes, or to its security.
++fn file_entry(key: &[u8]) -> bool {
++    matches!(key, b"Size" | b"Prev" | b"ID" | b"Encrypt" | b"XRefStm" | b"Type" | b"W" | b"Index" | b"Length" | b"Filter" | b"DecodeParms")
++}
++
++fn shared_trailer(doc: &Cos) -> Object {
++    Object::Dict(doc.trailer().iter().filter(|(k, _)| !file_entry(k)).map(|(k, v)| (k.clone(), v.clone())).collect())
++}
++
++// ── comparing ───────────────────────────────────────────────────────────────────────────────
++
++/// The references of a list, or `None` when it holds anything else or one twice.
++fn list(o: Option<&Object>, key: Option<&Name>, is_array: &impl Fn(ObjRef) -> bool) -> Option<Vec<ObjRef>> {
++    match o {
++        None => Some(Vec::new()),
++        // A page with one content stream may name it without a list.
++        Some(Object::Ref(r)) if key.is_some_and(|k| k == b"Contents") && !is_array(*r) => Some(vec![*r]),
++        Some(Object::Array(a)) => {
++            let mut seen = HashSet::new();
++            a.iter().map(|x| x.as_ref().filter(|r| seen.insert(*r))).collect()
++        }
++        _ => None,
++    }
++}
++
++/// How `old` becomes `new`: what stays in order stays, the rest goes and comes back.
++fn list_step(old: &[ObjRef], new: &[ObjRef]) -> What {
++    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
++    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
++    let (o, n) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
++    // The longest run of common entries in order: places in `new` that rise, found through `old`.
++    let place: HashMap<ObjRef, usize> = n.iter().enumerate().map(|(i, r)| (*r, i)).collect();
++    let common: Vec<(ObjRef, usize)> = o.iter().filter_map(|r| place.get(r).map(|i| (*r, *i))).collect();
++    let mut ends: Vec<usize> = Vec::new();
++    let mut from: Vec<Option<usize>> = Vec::with_capacity(common.len());
++    for (i, (_, at)) in common.iter().enumerate() {
++        let k = ends.partition_point(|&e| common[e].1 < *at);
++        from.push(k.checked_sub(1).map(|k| ends[k]));
++        if k == ends.len() { ends.push(i) } else { ends[k] = i }
++    }
++    let mut kept = HashSet::new();
++    let mut at = ends.last().copied();
++    while let Some(i) = at {
++        kept.insert(common[i].0);
++        at = from[i];
++    }
++    let removed = o.iter().filter(|r| !kept.contains(r)).copied().collect();
++    let added = (head..new.len() - tail).filter(|i| !kept.contains(&new[*i])).map(|i| (new[i], i.checked_sub(1).map(|p| new[p]))).collect();
++    What::List { removed, added }
++}
++
++/// Whether a stream may be a page's or a form's content, whose text can be merged.
++fn may_merge(s: &Stream) -> bool {
++    // However it is packed, as long as that loses nothing: files name one filter bare or in a
++    // list, and some pack twice.
++    let lossless =
++        |o: &Object| matches!(o.as_name(), Some(b"FlateDecode" | b"LZWDecode" | b"ASCII85Decode" | b"ASCIIHexDecode" | b"RunLengthDecode"));
++    let packed = match s.dict.get(b"Filter") {
++        None => true,
++        Some(Object::Array(a)) => a.iter().all(lossless),
++        Some(o) => lossless(o),
++    };
++    packed
++        && s.dict.get(b"DecodeParms").is_none_or(|p| numbers(p).is_empty())
++        && !s.dict.contains(b"Length1")
++        && !s.dict.contains(b"FunctionType")
++        && s.dict.name(b"Subtype").is_none_or(|t| t == b"Form")
++        && s.dict.name(b"Type").is_none_or(|t| t == b"XObject")
++}
++
++/// The one stretch by which `new` differs from `old`.
++fn text_step(old: &[u8], new: &[u8]) -> Option<What> {
++    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
++    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
++    let (o, n) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
++    // Mostly new: there is nothing to find it by.
++    if head + tail == 0 || o.len() > old.len() / 2 + AROUND {
++        return None;
++    }
++    Some(What::Text {
++        at: head,
++        before: old[head.saturating_sub(AROUND)..head].to_vec(),
++        old: o.to_vec(),
++        after: old[old.len() - tail..(old.len() - tail + AROUND).min(old.len())].to_vec(),
++        new: n.to_vec(),
++    })
++}
++
++fn is_stream(doc: &Cos, r: ObjRef) -> bool {
++    matches!(*doc.get(r), Object::Stream(_))
++}
++
++/// The documents an object is compared between.
++struct How<'a> {
++    old: &'a Cos,
++    new: &'a Cos,
++    /// It holds an applied redaction: a content stream is replaced whole, never merged, so the
++    /// removed text can't stay on because someone else changed the words around it.
++    redacted: bool,
++}
++
++/// Adds how `old` becomes `new` to `steps`. False when only the whole object says it.
++fn compare(old: Option<&Object>, new: &Object, path: &mut Vec<Name>, steps: &mut Vec<Step>, how: &How<'_>) -> bool {
++    let is_array = &|r: ObjRef| matches!(*how.new.get(r), Object::Array(_));
++    if old.is_some_and(|old| same(old, new)) {
++        return true;
++    }
++    let empty = Dict::new();
++    match (old, new) {
++        (Some(Object::Dict(a)), Object::Dict(b)) => compare_dicts(a, b, path, steps, how),
++        // An edit gives a page a copy of the resources it shared: said entry by entry, so two
++        // people doing that at once both add theirs ([`put_step`] makes the copy).
++        (Some(Object::Ref(r)), Object::Dict(b)) if !path.is_empty() && how.old.get(*r).as_dict().is_some() && !is_stream(how.old, *r) => {
++            steps.push(Step { path: path.clone(), what: What::Copy });
++            how.old.get(*r).as_dict().is_some_and(|a| compare_dicts(a, b, path, steps, how))
++        }
++        // Entry by entry, so two people adding to a list of resources that wasn't there both count.
++        (None, Object::Dict(b)) if !b.is_empty() && !path.is_empty() => compare_dicts(&empty, b, path, steps, how),
++        (Some(Object::Stream(a)), Object::Stream(b)) if path.is_empty() => {
++            if *a.raw == *b.raw {
++                return compare_dicts(&a.dict, &b.dict, path, steps, how);
++            }
++            if how.redacted || !may_merge(a) || !may_merge(b) {
++                return false;
++            }
++            let (Ok(from), Ok(to)) = (a.decoded_within(MAX_MERGED), b.decoded_within(MAX_MERGED)) else { return false };
++            // The filter is the writer's own business ([`put_text`] always writes one kind).
++            let plain = |d: &Dict| -> Dict {
++                d.iter().filter(|(k, _)| *k != b"Filter" && *k != b"DecodeParms").map(|(k, v)| (k.clone(), v.clone())).collect()
++            };
++            if from != to {
++                let Some(what) = text_step(&from, &to) else { return false };
++                steps.push(Step { path: Vec::new(), what });
++            }
++            compare_dicts(&plain(&a.dict), &plain(&b.dict), path, steps, how)
++        }
++        (_, Object::Array(_)) => {
++            match (list(old, path.last(), is_array), list(Some(new), path.last(), is_array)) {
++                (Some(a), Some(b)) if !b.is_empty() || old.is_some() => steps.push(Step { path: path.clone(), what: list_step(&a, &b) }),
++                _ if path.is_empty() => return false,
++                _ => steps.push(Step { path: path.clone(), what: What::Set(new.clone()) }),
++            }
++            true
++        }
++        _ if path.is_empty() => false,
++        _ => {
++            steps.push(Step { path: path.clone(), what: What::Set(new.clone()) });
++            true
++        }
++    }
++}
++
++fn compare_dicts(old: &Dict, new: &Dict, path: &mut Vec<Name>, steps: &mut Vec<Step>, how: &How<'_>) -> bool {
++    // Worked out from the pages by everyone ([`count_pages`]).
++    let counted = |d: &Dict| d.contains(b"Kids") && d.name(b"Type") == Some(b"Pages");
++    let skip = |key: &Name| key == b"Length" || (key == b"Count" && counted(old) && counted(new));
++    for (key, _) in old.iter().filter(|(k, _)| !new.contains(k) && !skip(k)) {
++        path.push(key.clone());
++        steps.push(Step { path: path.clone(), what: What::Remove });
++        path.pop();
++    }
++    for (key, value) in new.iter().filter(|(k, _)| !skip(k)) {
++        path.push(key.clone());
++        let said = compare(old.get(key), value, path, steps, how);
++        path.pop();
++        if !said {
++            return false;
++        }
++    }
++    true
++}
++
++/// Whether an object's deletion is told to the others: a page's or an annotation's, as links and
++/// bookmarks may still name it. Anything else, someone may have put to use at the same moment (a
++/// page duplicated while its text was being undone): it stays, and a save leaves it out once
++/// nothing uses it.
++fn deletes(o: &Object) -> bool {
++    o.as_dict().is_some_and(|d| matches!(d.name(b"Type"), Some(b"Page" | b"Pages")) || (d.contains(b"Rect") && d.contains(b"Subtype")))
++}
++
++/// What turns `old` into `new`, both without security of their own, and the objects `new` no
++/// longer has that the others keep ([`deletes`]). `unlinked` as in [`Live`].
++fn diff(old: &Cos, new: &Cos, unlinked: &mut HashSet<u32>) -> (Vec<Item>, Vec<(ObjRef, Arc<Object>)>) {
++    let mut items = Vec::new();
++    // What something stopped referring to in this diff.
++    let mut lost: HashSet<u32> = HashSet::new();
++    if new.full_save_required() && !old.full_save_required() {
++        items.push(Item::Rewrite { new_id: new.new_id_required() });
++    }
++    // Two states of one file differ only where either was edited. Across a save (undo past it)
++    // everything the document still uses is compared.
++    let nums: BTreeSet<u32> = if old.source_identity() == new.source_identity() {
++        old.modified_objects().into_iter().chain(new.modified_objects()).collect()
++    } else {
++        // What only the newer file has, someone else's page may use.
++        lost.extend(reachable_objects(old).unwrap_or_default().into_iter().filter(|n| *current(new, *n) == Object::Null));
++        reachable_objects(new).map(|s| s.into_iter().collect()).unwrap_or_default()
++    };
++    let mut fresh: BTreeMap<u32, Arc<Object>> = BTreeMap::new();
++    let mut changed: Vec<(u32, Arc<Object>, Arc<Object>)> = Vec::new();
++    for num in nums {
++        let (was, is) = (current(old, num), current(new, num));
++        if Arc::ptr_eq(&was, &is) || same(&was, &is) {
++            continue;
++        }
++        match (&*was, &*is) {
++            (Object::Null, _) => {
++                fresh.insert(num, is);
++            }
++            (_, Object::Null) => {
++                lost.insert(num);
++            }
++            _ => changed.push((num, was, is)),
++        }
++    }
++    let (trailer_was, trailer_is) = (shared_trailer(old), shared_trailer(new));
++    // What the others' copies may lack: what nothing in the document led to before this. A save
++    // of theirs left it out, or it was never sent.
++    let parts = if unlinked.is_empty() { HashSet::new() } else { with_parts(old, unlinked) };
++    let reached = std::cell::OnceCell::new();
++    let lacked = |num: &u32| !reached.get_or_init(|| reachable_objects(old).unwrap_or_default()).contains(num);
++    let bare: HashSet<u32> = changed.iter().map(|(n, ..)| *n).filter(|n| parts.contains(n) && lacked(n)).collect();
++    // What the changed objects refer to now that they didn't: the new objects among it, and what
++    // was taken up again, with everything those refer to in turn.
++    let mut whole: BTreeMap<u32, Arc<Object>> = BTreeMap::new();
++    let mut look: Vec<(u32, bool)> = Vec::new();
++    for (num, was, is) in changed.iter().map(|(n, a, b)| (Some(n), &**a, &**b)).chain([(None, &trailer_was, &trailer_is)]) {
++        let (before, after) = (numbers(was), numbers(is));
++        lost.extend(before.difference(&after));
++        let all = num.is_some_and(|n| bare.contains(n));
++        look.extend(after.iter().map(|n| (*n, all || !before.contains(n))));
++    }
++    let edited: HashSet<u32> = changed.iter().map(|(n, ..)| *n).collect();
++    let mut seen: HashSet<u32> = HashSet::new();
++    while let Some((num, gained)) = look.pop() {
++        if let Some(o) = fresh.remove(&num) {
++            // Its parts may be gone from the others' files with it.
++            look.extend(numbers(&o).into_iter().map(|n| (n, true)));
++            whole.insert(num, o);
++        } else if gained && !edited.contains(&num) && !whole.contains_key(&num) && seen.insert(num) {
++            let o = current(new, num);
++            // Everything on a page points back at it. Of the rest, one nothing used may be in
++            // this copy's file only: duplicating a page takes the same picture from anywhere.
++            if *o != Object::Null && (parts.contains(&num) || !is_page(&o)) && lacked(&num) {
++                look.extend(numbers(&o).into_iter().map(|n| (n, true)));
++                unlinked.remove(&num);
++                whole.insert(num, o);
++            }
++        }
++    }
++    let lost = with_parts(old, &lost);
++    let mut kept = Vec::new();
++    for num in lost.iter().filter(|n| *current(new, **n) == Object::Null) {
++        let (r, o) = (ObjRef::new(*num, old.generation(*num)), current(old, *num));
++        if deletes(&o) {
++            items.push(Item::Free(r));
++        } else if *o != Object::Null {
++            kept.push((r, o));
++        }
++    }
++    unlinked.extend(lost);
++    // A new object nothing refers to yet goes when something does. One whose deletion was undone
++    // may be referred to by what didn't change.
++    let used = if fresh.is_empty() { HashSet::new() } else { reachable_objects(new).unwrap_or_default() };
++    for (num, o) in fresh {
++        if used.contains(&num) {
++            whole.insert(num, o);
++        } else {
++            unlinked.insert(num);
++        }
++    }
++    // New objects before what refers to them.
++    items.extend(whole.into_iter().map(|(num, o)| Item::Whole(ObjRef::new(num, new.generation(num)), (*o).clone())));
++    let how = How { old, new, redacted: new.new_id_required() };
++    for (num, was, is) in changed {
++        let r = ObjRef::new(num, new.generation(num));
++        let mut steps = Vec::new();
++        // One the others may lack goes whole.
++        if !bare.contains(&num) && compare(Some(&was), &is, &mut Vec::new(), &mut steps, &how) {
++            if !steps.is_empty() {
++                items.push(Item::Change(r, steps));
++            }
++        } else {
++            items.push(Item::Whole(r, (*is).clone()));
++        }
++    }
++    let mut steps = Vec::new();
++    if compare(Some(&trailer_was), &trailer_is, &mut Vec::new(), &mut steps, &how) && !steps.is_empty() {
++        items.push(Item::Trailer(steps));
++    }
++    (items, kept)
++}
++
++// ── applying ────────────────────────────────────────────────────────────────────────────────
++
++/// Where `needle` is in `data`, nearest to `at`.
++fn nearest(data: &[u8], needle: &[u8], at: usize) -> Option<usize> {
++    if needle.is_empty() || needle.len() > data.len() {
++        return None;
++    }
++    if data.get(at..at.saturating_add(needle.len())) == Some(needle) {
++        return Some(at);
++    }
++    data.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle).map(|(i, _)| i).min_by_key(|i| i.abs_diff(at))
++}
++
++/// Replaces a stretch of a content stream. Left as it is when that stretch isn't there any more:
++/// someone else changed the same words first.
++fn put_text(s: &Stream, what: &What) -> Option<Stream> {
++    let What::Text { at, before, old, after, new } = what else { return None };
++    let data = s.decoded_within(MAX_MERGED * 2).ok()?;
++    let around = [before.as_slice(), old, after].concat();
++    let start = nearest(&data, &around, at.saturating_sub(before.len())).map(|i| i + before.len()).or_else(|| {
++        // Something beside it changed as well: the words alone, when they are there once.
++        let mut found = (old.len() >= 16).then(|| data.windows(old.len()).enumerate().filter(|(_, w)| *w == old.as_slice()).map(|(i, _)| i))?;
++        found.next().filter(|_| found.next().is_none())
++    })?;
++    let out = [data.get(..start)?, new, data.get(start + old.len()..)?].concat();
++    Some(Stream::flate(s.dict.clone(), &out))
++}
++
++fn put_list(o: &mut Object, removed: &[ObjRef], added: &[(ObjRef, Option<ObjRef>)]) {
++    let mut items = match std::mem::replace(o, Object::Null) {
++        Object::Array(a) => a,
++        r @ Object::Ref(_) => vec![r],
++        _ => Vec::new(),
++    };
++    items.retain(|x| x.as_ref().is_none_or(|r| !removed.contains(&r)));
++    let mut have: HashSet<ObjRef> = items.iter().filter_map(Object::as_ref).collect();
++    for (r, after) in added.iter().filter(|(r, _)| have.insert(*r)).collect::<Vec<_>>() {
++        let at = match after {
++            None => 0,
++            Some(a) => items.iter().position(|x| x.as_ref() == Some(*a)).map_or(items.len(), |i| i + 1),
++        };
++        items.insert(at, Object::Ref(*r));
++    }
++    *o = Object::Array(items);
++}
++
++/// The resources a page draws with, its own or those of the nodes above it.
++fn resources(doc: &Cos, page: &Dict) -> Dict {
++    let mut d = Cow::Borrowed(page);
++    for _ in 0..64 {
++        if let Some(res) = d.get(b"Resources") {
++            return doc.resolve(res).as_dict().cloned().unwrap_or_default();
++        }
++        let Some(up) = d.reference(b"Parent") else { break };
++        let up = doc.get(up);
++        let Some(up) = up.as_dict() else { break };
++        d = Cow::Owned(up.clone());
++    }
++    Dict::new()
++}
++
++/// `key` holds its own copy of the dictionary it names, if it names one.
++fn own_copy(d: &mut Dict, key: &Name, doc: &Cos) {
++    let Some(r) = d.reference(key).filter(|r| !is_stream(doc, *r)) else { return };
++    if let Some(copy) = doc.get(r).as_dict() {
++        d.set(key.clone(), Object::Dict(copy.clone()));
++    }
++}
++
++/// Makes one change to `o`, an object of `doc`.
++fn put_step(o: &mut Object, step: &Step, doc: &Cos) {
++    if let What::Text { .. } = step.what {
++        if let Object::Stream(s) = o
++            && let Some(next) = put_text(s, &step.what)
++        {
++            *s = next;
++        }
++        return;
++    }
++    let Some((last, way)) = step.path.split_last() else {
++        match &step.what {
++            What::Set(v) => *o = v.clone(),
++            What::List { removed, added } => put_list(o, removed, added),
++            What::Remove | What::Copy | What::Text { .. } => {}
++        }
++        return;
++    };
++    let mut d = match o.as_dict_mut() {
++        Some(d) => d,
++        None => return,
++    };
++    for key in way {
++        match d.get(key) {
++            None if matches!(step.what, What::Remove | What::Copy) => return,
++            // Resources of its own hide those it had from above.
++            None if key == b"Resources" && d.name(b"Type") == Some(b"Page") => {
++                let had = resources(doc, d);
++                d.set(key.clone(), Object::Dict(had));
++            }
++            None => d.set(key.clone(), Object::Dict(Dict::new())),
++            // Shared here, and a copy of its own for whoever changed it.
++            Some(_) => own_copy(d, key, doc),
++        }
++        // Someone else made it something else meanwhile (an object of its own): theirs stays.
++        let Some(Object::Dict(inner)) = d.get_mut(key) else { return };
++        d = inner;
++    }
++    match &step.what {
++        What::Set(v) => d.set(last.clone(), v.clone()),
++        What::Remove => {
++            d.remove(last);
++        }
++        What::List { removed, added } => {
++            let mut at = d.get(last).cloned().unwrap_or(Object::Null);
++            put_list(&mut at, removed, added);
++            d.set(last.clone(), at);
++        }
++        What::Copy => own_copy(d, last, doc),
++        What::Text { .. } => {}
++    }
++}
++
++/// Sets every page tree node's `/Count` to the pages under it: two people inserting or deleting
++/// pages at once each knew only their own. A page one person moved while another deleted it is
++/// gone, so its place in the list goes too. Returns how many pages there are.
++fn count_pages(doc: &mut Cos) -> i64 {
++    fn count(doc: &Cos, r: ObjRef, seen: &mut HashSet<u32>, fix: &mut Vec<(ObjRef, i64, Option<Vec<Object>>)>, depth: usize) -> i64 {
++        if depth > 64 || !seen.insert(r.num) {
++            return 0;
++        }
++        let o = doc.get(r);
++        let Some(d) = o.as_dict() else { return 0 };
++        let Some(kids) = d.get(b"Kids").map(|k| doc.resolve(k)) else { return 1 };
++        let kids = kids.as_array().cloned().unwrap_or_default();
++        let there: Vec<ObjRef> = kids.iter().filter_map(Object::as_ref).filter(|k| *doc.get(*k) != Object::Null).collect();
++        let n = there.iter().map(|k| count(doc, *k, seen, fix, depth + 1)).sum();
++        let gone = there.len() < kids.len();
++        if gone || d.int(b"Count") != Some(n) {
++            fix.push((r, n, gone.then(|| there.into_iter().map(Object::Ref).collect())));
++        }
++        n
++    }
++    let root = doc.root().map(|r| doc.get(r)).and_then(|c| c.as_dict().and_then(|c| c.reference(b"Pages")));
++    let Some(root) = root else { return 0 };
++    let mut fix = Vec::new();
++    let pages = count(doc, root, &mut HashSet::new(), &mut fix, 0);
++    for (r, n, kids) in fix {
++        let _ = doc.update_dict(r, |d| {
++            d.set(b"Count".to_vec(), Object::Int(n));
++            if let Some(kids) = kids {
++                d.set(b"Kids".to_vec(), Object::Array(kids));
++            }
++        });
++    }
++    pages
++}
++
++impl Patch {
++    fn apply(&self, doc: &mut Cos, unlinked: &mut HashSet<u32>) {
++        let mut pages = false;
++        let before = doc.clone();
++        for item in &self.0 {
++            match item {
++                Item::Rewrite { new_id: true } => doc.require_full_save_with_new_id(),
++                Item::Rewrite { new_id: false } => doc.require_full_save(),
++                Item::Free(r) => {
++                    unlinked.extend(with_parts(doc, &HashSet::from([r.num])));
++                    if *current(doc, r.num) != Object::Null {
++                        pages |= current(doc, r.num).as_dict().is_some_and(|d| matches!(d.name(b"Type"), Some(b"Page" | b"Pages")));
++                        doc.free(*r);
++                    }
++                }
++                Item::Whole(r, o) => {
++                    let was = current(doc, r.num);
++                    pages |= o.as_dict().is_some_and(|d| d.contains(b"Kids"));
++                    unlinked.extend(numbers(&was).difference(&numbers(o)));
++                    // What was to link it may be gone meanwhile.
++                    unlinked.insert(r.num);
++                    doc.set(*r, o.clone());
++                }
++                Item::Change(r, steps) => {
++                    let was = current(doc, r.num);
++                    if *was == Object::Null {
++                        continue;
++                    }
++                    let mut o = (*was).clone();
++                    steps.iter().for_each(|s| put_step(&mut o, s, doc));
++                    pages |= o.as_dict().is_some_and(|d| d.contains(b"Kids")) || matches!(o, Object::Array(_));
++                    unlinked.extend(numbers(&was).difference(&numbers(&o)));
++                    let r = ObjRef::new(r.num, doc.generation(r.num));
++                    if doc.set_existing(r, o.clone()).is_err() {
++                        doc.set(r, o);
++                    }
++                }
++                Item::Trailer(steps) => {
++                    let mut o = Object::Dict(doc.trailer().clone());
++                    steps.iter().filter(|s| s.path.first().is_some_and(|k| !file_entry(k))).for_each(|s| put_step(&mut o, s, doc));
++                    unlinked.extend(numbers(&Object::Dict(doc.trailer().clone())).difference(&numbers(&o)));
++                    if let Object::Dict(d) = o {
++                        *doc.trailer_mut() = d;
++                    }
++                }
++            }
++        }
++        // Several people deleting pages at once can leave none, which no PDF may have: the
++        // deletion the room numbered last isn't done.
++        if pages && count_pages(doc) == 0 {
++            let (rewrite, new_id) = (doc.full_save_required(), doc.new_id_required());
++            *doc = before;
++            match (rewrite, new_id) {
++                (_, true) => doc.require_full_save_with_new_id(),
++                (true, _) => doc.require_full_save(),
++                _ => {}
++            }
++        }
++    }
++
++    /// Whether only comments change: they are read again then, not the whole document.
++    fn only_comments(&self, before: &Cos) -> bool {
++        let comment = |o: &Object| {
++            o.as_dict().is_some_and(|d| {
++                d.contains(b"Rect") && d.name(b"Subtype").is_some_and(|s| !matches!(s, b"Widget" | b"Link" | b"FileAttachment" | b"Screen"))
++            })
++        };
++        let other = |o: &Object| o.as_dict().is_some_and(|d| d.contains(b"Rect") && d.contains(b"Subtype")) && !comment(o);
++        self.0.iter().all(|item| match item {
++            Item::Whole(r, o) => !other(o) && (*current(before, r.num) == Object::Null || comment(o)),
++            Item::Change(r, steps) => {
++                let was = current(before, r.num);
++                comment(&was)
++                    || (was.as_dict().is_some_and(|d| d.name(b"Type") == Some(b"Page"))
++                        && steps.iter().all(|s| s.path.len() == 1 && s.path[0] == b"Annots" && matches!(s.what, What::List { .. })))
++            }
++            Item::Free(r) => comment(&current(before, r.num)),
++            Item::Trailer(_) | Item::Rewrite { .. } => false,
++        })
++    }
++}
++
++// ── as text ─────────────────────────────────────────────────────────────────────────────────
++// An edit is written the way PDF writes an array: every object in it already has that form, and
++// it is plain ASCII. Stream data and texts are in base64 (PDF's own hex would double them).
++
++fn name(n: &[u8]) -> Object {
++    Object::Name(n.to_vec())
++}
++
++fn int(n: impl TryInto<i64>) -> Object {
++    Object::Int(n.try_into().unwrap_or(i64::MAX))
++}
++
++fn base64(b: &[u8]) -> Object {
++    Object::String(PdfString::literal(BASE64.encode(b)))
++}
++
++fn step_object(s: &Step) -> Object {
++    let mut a = vec![Object::Array(s.path.iter().map(|k| name(k)).collect())];
++    match &s.what {
++        What::Set(v) => a.extend([name(b"S"), v.clone()]),
++        What::Remove => a.push(name(b"X")),
++        What::Copy => a.push(name(b"C")),
++        What::List { removed, added } => {
++            let added = added.iter().flat_map(|(r, after)| [Object::Ref(*r), after.map_or(Object::Null, Object::Ref)]).collect();
++            a.extend([name(b"L"), Object::Array(removed.iter().map(|r| Object::Ref(*r)).collect()), Object::Array(added)]);
++        }
++        What::Text { at, before, old, after, new } => a.extend([name(b"T"), int(*at), base64(before), base64(old), base64(after), base64(new)]),
++    }
++    Object::Array(a)
++}
++
++fn item_object(item: &Item) -> Object {
++    let at = |tag: &[u8], r: &ObjRef| vec![name(tag), int(r.num), int(r.generation)];
++    let steps = |s: &[Step]| Object::Array(s.iter().map(step_object).collect());
++    Object::Array(match item {
++        Item::Whole(r, Object::Stream(s)) => {
++            let mut a = at(b"Z", r);
++            a.extend([Object::Dict(s.dict.clone()), base64(&s.raw)]);
++            a
++        }
++        Item::Whole(r, o) => {
++            let mut a = at(b"W", r);
++            a.push(o.clone());
++            a
++        }
++        Item::Change(r, s) => {
++            let mut a = at(b"E", r);
++            a.push(steps(s));
++            a
++        }
++        Item::Free(r) => at(b"F", r),
++        Item::Trailer(s) => vec![name(b"T"), steps(s)],
++        Item::Rewrite { new_id } => vec![name(b"R"), Object::Bool(*new_id)],
++    })
++}
++
++fn bytes_in(o: Option<&Object>) -> Option<Vec<u8>> {
++    BASE64.decode(&o?.as_string()?.bytes).ok()
++}
++
++fn step_of(o: &Object) -> Option<Step> {
++    let a = o.as_array()?;
++    let path = a.first()?.as_array()?.iter().map(|k| k.as_name().map(<[u8]>::to_vec)).collect::<Option<Vec<_>>>()?;
++    let what = match a.get(1)?.as_name()? {
++        b"S" => What::Set(a.get(2)?.clone()),
++        b"X" => What::Remove,
++        b"C" => What::Copy,
++        b"L" => What::List {
++            removed: a.get(2)?.as_array()?.iter().map(Object::as_ref).collect::<Option<_>>()?,
++            added: a.get(3)?.as_array()?.chunks(2).map(|c| Some((c.first()?.as_ref()?, c.get(1)?.as_ref()))).collect::<Option<_>>()?,
++        },
++        b"T" => What::Text {
++            at: usize::try_from(a.get(2)?.as_int()?).ok()?,
++            before: bytes_in(a.get(3))?,
++            old: bytes_in(a.get(4))?,
++            after: bytes_in(a.get(5))?,
++            new: bytes_in(a.get(6))?,
++        },
++        _ => return None,
++    };
++    Some(Step { path, what })
++}
++
++fn steps_of(o: Option<&Object>) -> Option<Vec<Step>> {
++    o?.as_array()?.iter().map(step_of).collect()
++}
++
++fn item_of(a: &[Object]) -> Option<Item> {
++    let at = || Some(ObjRef::new(u32::try_from(a.get(1)?.as_int()?).ok()?, u16::try_from(a.get(2)?.as_int()?).ok()?));
++    Some(match a.first()?.as_name()? {
++        b"W" => Item::Whole(at()?, a.get(3)?.clone()),
++        b"Z" => Item::Whole(at()?, Object::Stream(Stream::from_raw(a.get(3)?.as_dict()?.clone(), bytes_in(a.get(4))?))),
++        b"E" => Item::Change(at()?, steps_of(a.get(3))?),
++        b"F" => Item::Free(at()?),
++        b"T" => Item::Trailer(steps_of(a.get(1))?),
++        b"R" => Item::Rewrite { new_id: matches!(a.get(1), Some(Object::Bool(true))) },
++        _ => return None,
++    })
++}
++
++/// `items` as edits of at most [`MAX_EDIT_BYTES`], each with what it does. An object too big for
++/// one goes in pieces named from `piece`; it is there once the last one is.
++fn encode(items: Vec<Item>, piece: &mut impl FnMut() -> String) -> Vec<(String, Patch)> {
++    let mut out: Vec<(String, Patch)> = Vec::new();
++    let (mut text, mut patch) = (Vec::new(), Patch::default());
++    let close = |text: &mut Vec<u8>, patch: &mut Patch, out: &mut Vec<(String, Patch)>| {
++        if !text.is_empty() {
++            let body = String::from_utf8_lossy(&std::mem::take(text)).into_owned();
++            out.push((format!("[{body}]"), std::mem::take(patch)));
++        }
++    };
++    for item in items {
++        let written = bytes_of(&item_object(&item));
++        if written.len() + 2 > MAX_EDIT_BYTES {
++            close(&mut text, &mut patch, &mut out);
++            let (named, total) = (piece(), written.len());
++            let last = (total - 1) / PIECE;
++            let mut whole = Some(item);
++            for (i, part) in written.chunks(PIECE).enumerate() {
++                let o =
++                    Object::Array(vec![name(b"B"), Object::String(PdfString::literal(named.as_bytes())), int(total), int(i * PIECE), base64(part)]);
++                let done = if i == last { whole.take().into_iter().collect() } else { Vec::new() };
++                out.push((format!("[{}]", String::from_utf8_lossy(&bytes_of(&o))), Patch(done)));
++            }
++            continue;
++        }
++        if text.len() + written.len() + 2 > MAX_EDIT_BYTES {
++            close(&mut text, &mut patch, &mut out);
++        }
++        text.extend_from_slice(&written);
++        patch.0.push(item);
++    }
++    close(&mut text, &mut patch, &mut out);
++    out
++}
++
++/// Reads someone's edit. Pieces wait in `arriving`; the last one brings the object.
++fn decode(payload: &str, arriving: &mut HashMap<Vec<u8>, Vec<u8>>) -> Option<Patch> {
++    let whole = Lexer::new(payload.as_bytes(), 0).object().ok()?;
++    let mut items = Vec::new();
++    for entry in whole.as_array()? {
++        let a = entry.as_array()?;
++        if a.first()?.as_name()? != b"B" {
++            items.push(item_of(a)?);
++            continue;
++        }
++        let named = a.get(1)?.as_string()?.bytes.clone();
++        let (total, at) = (usize::try_from(a.get(2)?.as_int()?).ok()?, usize::try_from(a.get(3)?.as_int()?).ok()?);
++        let held = arriving.entry(named.clone()).or_default();
++        // The same piece twice (sent again after a dropped connection) changes nothing. One out
++        // of place means the start was before this copy joined: the object can't be put together.
++        if held.len() == at {
++            held.extend(bytes_in(a.get(4))?);
++        }
++        if held.len() == total
++            && let Some(bytes) = arriving.remove(&named)
++        {
++            items.push(item_of(Lexer::new(&bytes, 0).object().ok()?.as_array()?)?);
++        }
++    }
++    Some(Patch(items))
++}
++
++// ── page contents ───────────────────────────────────────────────────────────────────────────
++
++/// A page's `/Contents`, and the streams it holds. `None` when `r` is no page, or its content
++/// isn't all in streams of their own.
++fn contents(doc: &Cos, r: ObjRef) -> Option<(Object, Vec<ObjRef>)> {
++    let page = doc.get(r);
++    let d = page.as_dict().filter(|d| d.name(b"Type") == Some(b"Page"))?;
++    let held = d.get(b"Contents")?.clone();
++    let refs = match &*doc.resolve(&held) {
++        Object::Array(a) => a.iter().map(Object::as_ref).collect::<Option<Vec<_>>>()?,
++        _ => vec![held.as_ref()?],
++    };
++    Some((held, refs))
++}
++
++/// The page each content stream is on, before or after an edit; `None` for one on several.
++fn shown_by(before: &Cos, next: &Cos) -> HashMap<ObjRef, Option<u32>> {
++    let mut shown: HashMap<ObjRef, Option<u32>> = HashMap::new();
++    for page in pdfcraft_model::pages(before).iter().chain(&pdfcraft_model::pages(next)) {
++        let num = Some(page.obj.num);
++        for r in contents(before, page.obj).into_iter().chain(contents(next, page.obj)).flat_map(|(_, refs)| refs) {
++            let by = shown.entry(r).or_insert(num);
++            if *by != num {
++                *by = None;
++            }
++        }
++    }
++    shown
++}
++
++/// An edit writes a page's changed content as new streams. In a room the new data goes into the
++/// stream it takes the place of instead, or two people typing on one page would each replace the
++/// whole page. A stream another page shows as well is left alone.
++fn keep_streams(before: &Cos, next: &mut Cos) {
++    /// A page, its `/Contents` before, the streams that held, and which new one replaced which.
++    type Move = (ObjRef, Object, Vec<ObjRef>, Vec<(ObjRef, ObjRef)>);
++    let mut moves: Vec<Move> = Vec::new();
++    for num in next.modified_objects() {
++        let page = ObjRef::new(num, next.generation(num));
++        let (Some((held, was)), Some((_, is))) = (contents(before, page), contents(next, page)) else { continue };
++        if was == is {
++            continue;
++        }
++        let head = was.iter().zip(&is).take_while(|(a, b)| a == b).count();
++        let tail = was[head..].iter().rev().zip(is[head..].iter().rev()).take_while(|(a, b)| a == b).count();
++        let (old, new) = (&was[head..was.len() - tail], &is[head..is.len() - tail]);
++        if old.len() != new.len() {
++            continue;
++        }
++        let takes = |(a, b): &(ObjRef, ObjRef)| {
++            a != b
++                && !is.contains(a)
++                && *before.get(*b) == Object::Null
++                && matches!((&*before.get(*a), &*next.get(*b)), (Object::Stream(_), Object::Stream(_)))
++        };
++        let pairs: Vec<_> = old.iter().copied().zip(new.iter().copied()).filter(takes).collect();
++        if !pairs.is_empty() {
++            moves.push((page, held, was, pairs));
++        }
++    }
++    if moves.is_empty() {
++        return;
++    }
++    let shown = shown_by(before, next);
++    for (page, held, was, pairs) in moves {
++        let own = |r: &ObjRef| shown.get(r) == Some(&Some(page.num));
++        let pairs: Vec<_> = pairs.into_iter().filter(|(a, b)| own(a) && own(b)).collect();
++        let Some((_, is)) = contents(next, page).filter(|_| !pairs.is_empty()) else { continue };
++        for (a, b) in &pairs {
++            let data = (*next.get(*b)).clone();
++            next.set(*a, data);
++            next.free(*b);
++        }
++        let refs: Vec<ObjRef> = is.into_iter().map(|r| pairs.iter().find(|(_, b)| *b == r).map_or(r, |(a, _)| *a)).collect();
++        let contents = if refs == was { held } else { Object::Array(refs.into_iter().map(Object::Ref).collect()) };
++        let _ = next.update_dict(page, |d| d.set(b"Contents".to_vec(), contents));
++    }
++}
++
++/// The kinds of resources a page's content names.
++const KINDS: [&[u8]; 7] = [b"Font", b"XObject", b"ExtGState", b"ColorSpace", b"Pattern", b"Shading", b"Properties"];
++
++/// The resource an operator names: its kind and its name.
++fn resource_of(op: &Op) -> Option<(&'static [u8], &[u8])> {
++    let kind: &[u8] = match op.op.as_slice() {
++        b"Tf" => return op.name(0).map(|n| (KINDS[0], n)),
++        b"Do" => b"XObject",
++        b"gs" => b"ExtGState",
++        b"cs" | b"CS" => b"ColorSpace",
++        b"scn" | b"SCN" => b"Pattern",
++        b"sh" => b"Shading",
++        b"BDC" | b"DP" if op.operands.len() == 2 => b"Properties",
++        _ => return None,
++    };
++    op.operands.last().and_then(Object::as_name).map(|n| (kind, n))
++}
++
++/// Where `op`, at `span` of `data`, writes the name `name`. `None` when it's spelled otherwise.
++fn name_at(data: &[u8], span: std::ops::Range<usize>, name: &[u8]) -> Option<std::ops::Range<usize>> {
++    let written = [b"/", name].concat();
++    let text = data.get(span.clone())?;
++    let ends = |i: usize| text.get(i).is_none_or(|b| b.is_ascii_whitespace() || b"/[]<>()%{}".contains(b));
++    let at = text.windows(written.len()).enumerate().filter(|(i, w)| *w == written && ends(i + written.len())).next_back()?.0;
++    Some(span.start + at + 1..span.start + at + written.len())
++}
++
++/// The name of a new resource says whose it is. An edit takes the first name that is free on the
++/// page, which is the same one for two people adding a font at once: one of them would show their
++/// text in the other's font. So what an edit added to a page or a form, or put in the place of
++/// another, is named after this person's `band`, there and in the content that uses it.
++fn own_names(before: &Cos, next: &mut Cos, band: u32) {
++    let tag = format!("-{band:x}").into_bytes();
++    let mut shown: Option<HashMap<ObjRef, Option<u32>>> = None;
++    for num in next.modified_objects() {
++        let r = ObjRef::new(num, next.generation(num));
++        let (was, is) = (before.get(r), next.get(r));
++        let form = matches!(&*is, Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Form"));
++        let (Some(a), Some(b)) = (was.as_dict(), is.as_dict()) else { continue };
++        if !form && b.name(b"Type") != Some(b"Page") {
++            continue;
++        }
++        let (had, has) = (resources(before, a), resources(next, b));
++        let kind_of =
++            |doc: &Cos, all: &Dict, kind: &[u8]| all.get(kind).map(|k| doc.resolve(k)).and_then(|k| k.as_dict().cloned()).unwrap_or_default();
++        let mut renamed: HashMap<(&[u8], Name), Name> = HashMap::new();
++        for kind in KINDS {
++            let (old, new) = (kind_of(before, &had, kind), kind_of(next, &has, kind));
++            for (key, value) in new.iter().filter(|(k, v)| !old.get(k).is_some_and(|o| same(o, v))) {
++                let refs = numbers(value);
++                // What refers to nothing (a standard font, an opacity) is the same whoever adds
++                // it. Some are named after their object.
++                if refs.is_empty() || refs.iter().any(|n| key.ends_with(n.to_string().as_bytes())) || key.windows(tag.len()).any(|w| w == tag) {
++                    continue;
++                }
++                let first = [key.as_slice(), &tag].concat();
++                let name = (0..=new.len()).map(|i| if i == 0 { first.clone() } else { [&first, format!(".{i}").as_bytes()].concat() });
++                if let Some(name) = name.into_iter().find(|n| !new.contains(n)) {
++                    renamed.insert((kind, key.clone()), name);
++                }
++            }
++        }
++        if renamed.is_empty() {
++            continue;
++        }
++        let streams = if form { vec![r] } else { contents(next, r).map(|(_, refs)| refs).unwrap_or_default() };
++        let data: Option<Vec<Vec<u8>>> = streams
++            .iter()
++            .map(|s| match &*next.get(*s) {
++                Object::Stream(s) => s.decoded_within(MAX_MERGED).ok(),
++                _ => None,
++            })
++            .collect();
++        let Some(data) = data else { continue };
++        // Whether this edit wrote the stream, for this page alone.
++        let shown = shown.get_or_insert_with(|| shown_by(before, next));
++        let own: Vec<bool> = streams
++            .iter()
++            .map(|s| {
++                (form || shown.get(s) == Some(&Some(num)))
++                    && !matches!((&*before.get(*s), &*next.get(*s)), (Object::Stream(a), Object::Stream(b)) if *a.raw == *b.raw)
++            })
++            .collect();
++        let pieces = Pieces::join(&data);
++        let mut uses = Vec::new();
++        for op in &pieces.parse().ops {
++            let Some((kind, name)) = resource_of(op) else { continue };
++            let key = (kind, name.to_vec());
++            if !renamed.contains_key(&key) {
++                continue;
++            }
++            match name_at(pieces.data(), op.span.clone(), name).filter(|at| own.get(pieces.piece_of(at.start)) == Some(&true)) {
++                Some(at) => uses.push((at, key)),
++                None => {
++                    renamed.remove(&key);
++                }
++            }
++        }
++        let edits = uses.into_iter().filter_map(|(at, key)| Some((at, renamed.get(&key)?.clone())));
++        let written = pieces.splice(edits.collect::<Vec<_>>());
++        for ((r, was), is) in streams.iter().zip(&data).zip(written) {
++            if *was != is
++                && let Object::Stream(s) = &*next.get(*r)
++            {
++                next.set(*r, Object::Stream(Stream::flate(s.dict.clone(), &is)));
++            }
++        }
++        let mut all = has.clone();
++        for kind in KINDS.iter().filter(|kind| renamed.keys().any(|(k, _)| k == *kind)) {
++            let (old, mut new) = (kind_of(before, &had, kind), kind_of(next, &has, kind));
++            for ((_, key), name) in renamed.iter().filter(|((k, _), _)| k == kind) {
++                let Some(value) = new.remove(key) else { continue };
++                new.set(name.clone(), value);
++                if let Some(value) = old.get(key) {
++                    new.set(key.clone(), value.clone());
++                }
++            }
++            all.set(kind.to_vec(), Object::Dict(new));
++        }
++        let _ = next.update_dict(r, |d| d.set(b"Resources".to_vec(), Object::Dict(all)));
++    }
++}
++
++// ── the session ─────────────────────────────────────────────────────────────────────────────
++
++/// Before an edit of this person's changes `next`: in a room, new objects are numbered from
++/// their own band.
++pub(crate) fn before_edit(live: Option<&Live>, next: &mut Cos) {
++    if let Some(live) = live {
++        next.set_add_from(Some(live.add_from));
++    }
++}
++
++/// After it changed `next` from `before`: where that numbering got to, the page contents in the
++/// streams the others know, and new resources under names of this person's own.
++pub(crate) fn after_edit(live: Option<&mut Live>, before: &Cos, next: &mut Cos) {
++    if let Some(live) = live {
++        live.add_from = next.add_from().unwrap_or(live.add_from);
++        keep_streams(before, next);
++        own_names(before, next, (live.first - BAND_FROM) / BAND);
++    }
++}
++
++/// What an edit that has to wait until this person is alone says.
++const NOT_WITH_OTHERS: &str = "someone else has this PDF open too; do this when you are the only one in it";
++
++impl Live {
++    /// Records how the document changed since it was last looked at.
++    pub(crate) fn note(&mut self, cos: &mut Cos) {
++        // A typed Password-field value never leaves this copy, as it is never saved.
++        let Ok(mut now) = writable(cos).map(Cow::into_owned) else { return };
++        if !self.shown.read_state().matches(&now) {
++            let (items, kept) = diff(&self.shown, &now, &mut self.unlinked);
++            self.unsent.extend(items);
++            for (r, o) in kept {
++                now.set(r, (*o).clone());
++                cos.set(r, (*o).clone());
++            }
++        }
++        self.shown = now;
++    }
++
++    /// The document was saved and read again: the same document, from another file.
++    pub(crate) fn rebase(&mut self, saved: &Cos) {
++        // The save's date is this copy's own, but an /Info it made for it is everyone's: the
++        // title someone gives the document next goes in there.
++        let info = |doc: &Cos| doc.trailer().get(b"Info").cloned();
++        if let Some(made) = info(saved).filter(|made| info(&self.shown).as_ref() != Some(made)) {
++            if let Object::Ref(r) = made {
++                self.unsent.push(Item::Whole(r, (*saved.get(r)).clone()));
++            }
++            self.unlinked.extend(numbers(&shared_trailer(&self.shown)).difference(&numbers(&shared_trailer(saved))));
++            self.unsent.push(Item::Trailer(vec![Step { path: vec![b"Info".to_vec()], what: What::Set(made) }]));
++        }
++        self.shown = saved.clone();
++        if self.unsent.is_empty() && self.pending.is_empty() {
++            self.base = saved.clone();
++        }
++    }
++}
++
++impl Document {
++    /// An edit that changes who can open the file waits until this person is alone.
++    pub(crate) fn allow_edit(&self, edit: &Edit) -> Result<(), EditError> {
++        if changes_security(edit) { self.alone() } else { Ok(()) }
++    }
++
++    /// Refuses what can't be shared while someone else is in the document's room.
++    pub(crate) fn alone(&self) -> Result<(), EditError> {
++        if self.live_edit.as_ref().is_some_and(|l| l.others) { Err(EditError::Invalid(NOT_WITH_OTHERS.into())) } else { Ok(()) }
++    }
++
++    /// `cos` as a save writes it: in a room, what the save adds (an /Info for its date) is
++    /// numbered from this person's band like any new object.
++    pub(crate) fn numbered<'a>(&self, cos: Cow<'a, Cos>) -> Cow<'a, Cos> {
++        let Some(live) = self.live_edit.as_ref() else { return cos };
++        let mut cos = cos.into_owned();
++        cos.set_add_from(Some(live.add_from));
++        Cow::Owned(cos)
++    }
++
++    /// Whether saves keep the object numbers, for the others' edits.
++    pub(crate) fn keep_numbers(&self) -> bool {
++        self.live_edit.is_some()
++    }
++}
++
++/// Whether the edit, or one in its batch, changes the document's security.
++fn changes_security(edit: &Edit) -> bool {
++    match edit {
++        Edit::Protect(_) | Edit::RemoveProtection => true,
++        Edit::Batch { edits, .. } => edits.iter().any(changes_security),
++        _ => false,
++    }
++}
++
++impl Session {
++    /// Document `id` joins a room: from now on its changes can be shared, and new objects are
++    /// numbered from `first` ([`band`]). Changes made since the file was opened count as this
++    /// person's. False when the document can't be edited, or isn't open.
++    pub fn live_start(&mut self, id: DocId, first: u32) -> bool {
++        let Ok(doc) = self.doc_mut(id) else { return false };
++        let Some(editor) = doc.editor.as_ref() else { return false };
++        if doc.live_edit.is_none() {
++            let opened = if doc.dirty {
++                Cos::open_with_password(editor.saved.clone(), editor.saved_keys.reopen.as_deref()).unwrap_or_else(|_| editor.cos.clone())
++            } else {
++                editor.cos.clone()
++            };
++            doc.live_edit = Some(Box::new(Live {
++                base: opened.clone(),
++                shown: opened,
++                shown_generation: doc.generation.wrapping_sub(1),
++                unsent: Vec::new(),
++                pending: Vec::new(),
++                arriving: HashMap::new(),
++                unlinked: HashSet::new(),
++                add_from: first,
++                first,
++                pieces: 0,
++                others: false,
++            }));
++        }
++        true
++    }
++
++    /// Document `id` left its room.
++    pub fn live_stop(&mut self, id: DocId) {
++        if let Ok(doc) = self.doc_mut(id) {
++            doc.live_edit = None;
++        }
++    }
++
++    /// Whether document `id` is in a room.
++    pub fn is_live(&self, id: DocId) -> bool {
++        self.get(id).is_some_and(|d| d.live_edit.is_some())
++    }
++
++    /// Document `id`'s pages in order, each by its object, to see where one went.
++    pub fn live_pages(&self, id: DocId) -> Vec<(u32, u16)> {
++        let cos = self.get(id).and_then(|d| d.editor.as_ref()).map(|e| &e.cos);
++        cos.map(|c| pdfcraft_model::pages(c).iter().map(|p| (p.obj.num, p.obj.generation)).collect()).unwrap_or_default()
++    }
++
++    /// Whether someone else is in document `id`'s room now.
++    pub fn live_others(&mut self, id: DocId, others: bool) {
++        if let Some(live) = self.doc_mut(id).ok().and_then(|d| d.live_edit.as_mut()) {
++            live.others = others;
++        }
++    }
++
++    /// Whether document `id` changed since its changes were last shared.
++    pub fn live_changed(&self, id: DocId) -> bool {
++        self.get(id).is_some_and(|d| d.live_edit.as_ref().is_some_and(|l| l.shown_generation != d.generation || !l.unsent.is_empty()))
++    }
++
++    /// Hands this person's changes since the last call to `submit`, as edits for the room; it
++    /// returns the id each was given.
++    pub fn live_share(&mut self, id: DocId, submit: &mut dyn FnMut(String) -> Option<u64>) {
++        let Ok(doc) = self.doc_mut(id) else { return };
++        let (Some(live), Some(editor)) = (doc.live_edit.as_mut(), doc.editor.as_mut()) else { return };
++        if live.shown_generation != doc.generation {
++            live.note(&mut editor.cos);
++            live.shown_generation = doc.generation;
++        }
++        let items = std::mem::take(&mut live.unsent);
++        let (first, pieces) = (live.first, &mut live.pieces);
++        let edits = encode(items, &mut || {
++            *pieces = pieces.wrapping_add(1);
++            format!("{first}-{pieces}")
++        });
++        for (payload, patch) in edits {
++            match submit(payload) {
++                Some(edit) => live.pending.push((edit, patch)),
++                // Not in the room just now: it stays this person's, for the next time.
++                None => live.unsent.extend(patch.0),
++            }
++        }
++    }
++
++    /// Takes the room's edits, in its order. This person's own changes are shared first
++    /// (`submit`, as for [`Session::live_share`]). Returns whether the document changed, and
++    /// needs showing again; an edit that can't be read is left out.
++    pub fn live_receive(&mut self, id: DocId, edits: Vec<LiveEdit>, submit: &mut dyn FnMut(String) -> Option<u64>) -> Result<bool, EditError> {
++        self.live_share(id, submit);
++        let doc = self.doc_mut(id)?;
++        let Some(mut live) = doc.live_edit.take() else { return Ok(false) };
++        let result = guard(|| receive(doc, &mut live, edits)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
++        live.shown_generation = doc.generation;
++        doc.live_edit = Some(live);
++        result
++    }
++}
++
++fn receive(doc: &mut Document, live: &mut Live, edits: Vec<LiveEdit>) -> Result<bool, EditError> {
++    let mut theirs: Vec<Patch> = Vec::new();
++    let mut dropped = false;
++    for edit in edits {
++        match edit {
++            LiveEdit::Theirs(payload) => {
++                if let Some(patch) = decode(&payload, &mut live.arriving).filter(|p| !p.0.is_empty()) {
++                    patch.apply(&mut live.base, &mut live.unlinked);
++                    theirs.push(patch);
++                }
++            }
++            LiveEdit::Mine(id) => {
++                if let Some(at) = live.pending.iter().position(|(i, _)| *i == id) {
++                    let (_, patch) = live.pending.remove(at);
++                    patch.apply(&mut live.base, &mut live.unlinked);
++                }
++                if live.pending.is_empty() && live.unsent.is_empty() && theirs.is_empty() && !dropped {
++                    live.base = live.shown.clone();
++                }
++            }
++            LiveEdit::Dropped(id) => {
++                let before = live.pending.len();
++                live.pending.retain(|(i, _)| *i != id);
++                dropped |= live.pending.len() != before;
++            }
++        }
++    }
++    if theirs.is_empty() && !dropped {
++        return Ok(false);
++    }
++    let Some(editor) = doc.editor.as_mut() else { return Ok(false) };
++    let mut scratch = HashSet::new();
++    let scope = if !dropped && theirs.iter().all(|p| p.only_comments(&editor.cos)) { Scope::Comments } else { Scope::Full };
++    // Security changed here and not saved yet can't be told as an edit, so it isn't in the agreed
++    // state: the others' edits go straight in, and it stays.
++    let mut next = if editor.cos.encryption_changed() {
++        let mut next = editor.cos.clone();
++        theirs.iter().for_each(|p| p.apply(&mut next, &mut scratch));
++        next
++    } else {
++        let mut next = live.base.clone();
++        live.pending.iter().for_each(|(_, p)| p.apply(&mut next, &mut scratch));
++        Patch(live.unsent.clone()).apply(&mut next, &mut scratch);
++        next
++    };
++    let shown = next.clone();
++    let typed = pdfcraft_forms::password_values(&editor.cos);
++    if !typed.is_empty() {
++        pdfcraft_forms::restore_password_values(&mut next, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
++    }
++    for (_, step, _, _) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
++        theirs.iter().for_each(|p| p.apply(step, &mut scratch));
++    }
++    let previous = std::mem::replace(&mut editor.cos, next);
++    if let Err(e) = Session::refresh_live(doc, scope) {
++        if let Some(editor) = doc.editor.as_mut() {
++            editor.cos = previous;
++        }
++        Session::refresh_live(doc, Scope::Full).ok();
++        return Err(e);
++    }
++    live.shown = shown;
++    // Not a change of this person's to save: a clean document stays clean.
++    doc.generation += 1;
++    Session::live_scripts_follow(doc, &previous);
++    Ok(true)
++}
++
++#[cfg(test)]
++#[path = "collab_tests.rs"]
++mod tests;
+diff --git a/crates/engine/src/collab_tests.rs b/crates/engine/src/collab_tests.rs
+new file mode 100644
+index 0000000..207d918
+--- /dev/null
++++ b/crates/engine/src/collab_tests.rs
+@@ -0,0 +1,784 @@
++//! Live editing between copies of one PDF, with a room that numbers the edits as the hub does.
++
++use std::collections::VecDeque;
++
++use pdfcraft_annot::{NewAnnotation, NoteIcon, Shape, Style};
++
++use super::*;
++use crate::tests::{fixture, page_texts};
++use crate::{AddedText, FieldValue, NewField, Protection};
++
++struct Copy {
++    s: Session,
++    id: DocId,
++    /// Submitted, not at the hub yet.
++    out: VecDeque<(u64, String)>,
++    next: u64,
++    /// How far into the room's log this copy has read.
++    seen: usize,
++}
++
++#[derive(Default)]
++struct Room {
++    copies: Vec<Copy>,
++    log: Vec<(usize, u64, String)>,
++    /// What the last save held: how far into the log, and the file.
++    saved: Option<(usize, Arc<Vec<u8>>)>,
++}
++
++impl Room {
++    fn of(bytes: &Arc<Vec<u8>>, people: usize) -> Self {
++        let mut room = Room { saved: Some((0, bytes.clone())), ..Room::default() };
++        (0..people).for_each(|_| room.join());
++        room
++    }
++
++    fn join(&mut self) {
++        let (seen, bytes) = self.saved.clone().unwrap();
++        let mut s = Session::new().with_clock(|| 1_700_000_000);
++        let id = s.open("shared.pdf", None, bytes, Some("pw")).unwrap();
++        let names: Vec<String> = (0..self.copies.len()).map(|i| format!("person {i}")).collect();
++        assert!(s.live_start(id, band(&format!("person {}", names.len()), names.iter().map(String::as_str))));
++        self.copies.push(Copy { s, id, out: VecDeque::new(), next: 0, seen });
++        let many = self.copies.len() > 1;
++        self.copies.iter_mut().for_each(|c| c.s.live_others(c.id, many));
++    }
++
++    fn apply(&mut self, who: usize, edit: Edit) {
++        let c = &mut self.copies[who];
++        c.s.apply(c.id, edit).unwrap();
++    }
++
++    /// `who` shares what changed; the hub doesn't have it yet.
++    fn share(&mut self, who: usize) {
++        let Copy { s, id, out, next, .. } = &mut self.copies[who];
++        s.live_share(*id, &mut |payload| submit(out, next, payload));
++    }
++
++    /// The hub numbers up to `n` of the edits on their way from `who`.
++    fn number(&mut self, who: usize, n: usize) {
++        for _ in 0..n {
++            let Some((edit, payload)) = self.copies[who].out.pop_front() else { return };
++            self.log.push((who, edit, payload));
++        }
++    }
++
++    /// `who` takes up to `n` more of the room's edits.
++    fn receive(&mut self, who: usize, n: usize) -> bool {
++        let Copy { s, id, out, next, seen } = &mut self.copies[who];
++        let upto = seen.saturating_add(n).min(self.log.len());
++        let edits = self.log[*seen..upto]
++            .iter()
++            .map(|(from, edit, payload)| if *from == who { LiveEdit::Mine(*edit) } else { LiveEdit::Theirs(payload.clone()) })
++            .collect();
++        *seen = upto;
++        s.live_receive(*id, edits, &mut |payload| submit(out, next, payload)).unwrap()
++    }
++
++    /// `who` saves, once the room numbered all of theirs and they have everything.
++    fn save(&mut self, who: usize) -> Arc<Vec<u8>> {
++        self.settle();
++        let c = &mut self.copies[who];
++        let bytes = c.s.save_bytes(c.id).unwrap();
++        c.s.check_save(c.id, &bytes).unwrap();
++        let before = graph(c);
++        c.s.mark_saved(c.id, bytes.clone(), None).unwrap();
++        let after = graph(c);
++        for (num, was) in &before {
++            assert_eq!(Some(was), after.get(num), "object {num} in the saved file");
++        }
++        self.saved = Some((self.log.len(), bytes.clone()));
++        bytes
++    }
++
++    fn settle(&mut self) {
++        loop {
++            for who in 0..self.copies.len() {
++                self.share(who);
++                self.number(who, usize::MAX);
++            }
++            (0..self.copies.len()).for_each(|who| {
++                self.receive(who, usize::MAX);
++            });
++            if self.copies.iter().all(|c| c.out.is_empty() && c.seen == self.log.len() && !c.s.live_changed(c.id)) {
++                return;
++            }
++        }
++    }
++
++    fn texts(&self, who: usize) -> Vec<String> {
++        page_texts(&self.copies[who].s, self.copies[who].id)
++    }
++
++    fn comments(&self, who: usize) -> Vec<String> {
++        let c = &self.copies[who];
++        c.s.get(c.id).unwrap().info.annotations.iter().map(|a| a.contents.clone().unwrap_or_default()).collect()
++    }
++
++    /// Everyone has the same document, and it reads as a sound one.
++    fn assert_same(&self, what: &str) {
++        let first = graph(&self.copies[0]);
++        for (who, c) in self.copies.iter().enumerate() {
++            let g = graph(c);
++            for num in first.keys().chain(g.keys()) {
++                let read = |g: &BTreeMap<u32, String>| g.get(num).cloned().unwrap_or_else(|| "nothing".into());
++                assert_eq!(read(&first), read(&g), "{what}: object {num}, copy 0 against copy {who}");
++            }
++            let d = c.s.get(c.id).unwrap();
++            let cos = &d.editor.as_ref().unwrap().cos;
++            let tree = pdfcraft_model::pages(cos);
++            assert_eq!(
++                d.info.pages.len(),
++                tree.len(),
++                "{what}: {:?} of {}",
++                tree.iter().map(|p| p.obj.num).collect::<Vec<_>>(),
++                first.get(&2).cloned().unwrap_or_default()
++            );
++        }
++    }
++}
++
++fn submit(out: &mut VecDeque<(u64, String)>, next: &mut u64, payload: String) -> Option<u64> {
++    assert!(payload.is_ascii(), "plain text: {payload:.200}");
++    assert!(payload.len() <= MAX_EDIT_BYTES, "{} bytes", payload.len());
++    *next += 1;
++    out.push_back((*next, payload));
++    Some(*next)
++}
++
++/// Entries by name, in the dictionaries inside as well: their order says nothing.
++fn sort(d: &mut Dict) {
++    fn inside(o: &mut Object) {
++        match o {
++            Object::Dict(d) => sort(d),
++            Object::Array(a) => a.iter_mut().for_each(inside),
++            _ => {}
++        }
++    }
++    let mut entries: Vec<_> = d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
++    entries.iter_mut().for_each(|(_, v)| inside(v));
++    entries.sort_by(|a, b| a.0.cmp(&b.0));
++    *d = entries.into_iter().collect();
++}
++
++/// Every object the document uses as text, without what a save stamps.
++fn graph(c: &Copy) -> BTreeMap<u32, String> {
++    let cos = &c.s.get(c.id).unwrap().editor.as_ref().unwrap().cos;
++    let info = cos.trailer().reference(b"Info").map(|r| r.num);
++    let mut nums: Vec<u32> = reachable_objects(cos).unwrap().into_iter().collect();
++    nums.sort_unstable();
++    let mut out: BTreeMap<u32, String> = nums
++        .into_iter()
++        .map(|num| {
++            let mut o = (*current(cos, num)).clone();
++            let mut data = String::new();
++            if let Object::Stream(s) = &o {
++                let bytes = s.decoded().unwrap_or_else(|_| s.raw.to_vec());
++                data = String::from_utf8_lossy(&bytes).into_owned();
++            }
++            if let Some(d) = o.as_dict_mut() {
++                d.remove(b"Length");
++                d.remove(b"Filter");
++                d.remove(b"DecodeParms");
++                if Some(num) == info {
++                    d.remove(b"ModDate");
++                }
++                sort(d);
++            }
++            let mut o = if let Object::Stream(s) = o { Object::Dict(s.dict) } else { o };
++            one_way(&mut o);
++            // A reference by another generation than the object's own leads nowhere.
++            refs(&o, &mut |r| {
++                assert!(
++                    cos.generation(r.num) == r.generation || *current(cos, r.num) == Object::Null,
++                    "object {num} refers to {r:?}, which is {}",
++                    cos.generation(r.num)
++                );
++            });
++            (num, format!("{} {} {data}", cos.generation(num), String::from_utf8_lossy(&bytes_of(&o))))
++        })
++        .collect();
++    let mut trailer = shared_trailer(cos);
++    // A save gives a file without an /Info one for its date.
++    if let Object::Dict(d) = &mut trailer {
++        d.remove(b"Info");
++    }
++    if let Some(info) = info
++        && out.get(&info).is_some_and(|i| i.trim().ends_with(" <<>>"))
++    {
++        out.remove(&info);
++    }
++    out.insert(0, String::from_utf8_lossy(&bytes_of(&trailer)).into_owned());
++    out
++}
++
++/// Strings written one way: an encrypted file has them in hexadecimal.
++fn one_way(o: &mut Object) {
++    match o {
++        Object::String(s) => *s = PdfString::literal(s.bytes.clone()),
++        Object::Array(a) => a.iter_mut().for_each(one_way),
++        Object::Dict(d) => {
++            *d = d
++                .iter()
++                .map(|(k, v)| (k.clone(), v.clone()))
++                .map(|(k, mut v)| {
++                    one_way(&mut v);
++                    (k, v)
++                })
++                .collect()
++        }
++        _ => {}
++    }
++}
++
++fn note(page: usize, text: &str) -> Edit {
++    let shape = Shape::Note { at: [20.0, 200.0], icon: NoteIcon::default() };
++    Edit::AddAnnotation(NewAnnotation { page, style: Style::default_for(&shape), shape, contents: text.into(), author: "Test (é)".into() })
++}
++
++fn text(page: usize, y: f64, text: &str) -> Edit {
++    Edit::AddText { page, text: AddedText { rect: [20.0, y, 180.0, y + 20.0], text: text.into(), ..Default::default() } }
++}
++
++fn redaction(page: usize) -> Edit {
++    let shape =
++        Shape::Redact { quads: vec![pdfcraft_annot::rect_quad([0.0, 140.0, 200.0, 180.0])], overlay: String::new(), look: Default::default() };
++    Edit::AddAnnotation(NewAnnotation { page, style: Style::default_for(&shape), shape, contents: String::new(), author: "Test".into() })
++}
++
++/// Ways files pack a page's content.
++#[derive(Clone, Copy, Debug)]
++enum Packed {
++    /// `/FlateDecode`
++    Flate,
++    /// `[/FlateDecode]`
++    List,
++    /// `[/ASCIIHexDecode /FlateDecode]`, with parameters
++    Twice,
++    Not,
++}
++
++const PACKED: [Packed; 4] = [Packed::Flate, Packed::List, Packed::Twice, Packed::Not];
++
++fn content(packed: Packed, data: &[u8]) -> Object {
++    let mut s = Stream::flate(Dict::new(), data);
++    let name = |n: &[u8]| Object::Name(n.to_vec());
++    match packed {
++        Packed::Flate => {}
++        Packed::List => s.dict.set(b"Filter".to_vec(), Object::Array(vec![name(b"FlateDecode")])),
++        Packed::Twice => {
++            let hex: String = s.raw.iter().map(|b| format!("{b:02x}")).chain([">".into()]).collect();
++            s.raw = hex.into_bytes().into();
++            s.dict.set(b"Filter".to_vec(), Object::Array(vec![name(b"ASCIIHexDecode"), name(b"FlateDecode")]));
++            let params: Dict = [(b"Predictor".to_vec(), Object::Int(1))].into_iter().collect();
++            s.dict.set(b"DecodeParms".to_vec(), Object::Array(vec![Object::Null, Object::Dict(params)]));
++        }
++        Packed::Not => s = Stream::from_raw(Dict::new(), data.to_vec()),
++    }
++    Object::Stream(s)
++}
++
++/// Where a page's fonts are written.
++#[derive(Clone, Copy, Debug)]
++enum Fonts {
++    Own,
++    /// The page's `/Font` is an object of its own.
++    Shared,
++    /// The page's `/Resources` is.
++    AllShared,
++    /// The page has none; the node above it does.
++    Inherited,
++}
++
++const FONTS: [Fonts; 4] = [Fonts::Own, Fonts::Shared, Fonts::AllShared, Fonts::Inherited];
++
++/// `file` with its first page's fonts written as `fonts` says.
++fn with_fonts(file: Arc<Vec<u8>>, fonts: Fonts) -> Arc<Vec<u8>> {
++    let mut doc = Cos::open(file).unwrap();
++    let page = pdfcraft_model::pages(&doc)[0].obj;
++    let d = doc.get(page).as_dict().unwrap().clone();
++    let mut res = resources(&doc, &d);
++    let key = b"Resources".to_vec();
++    match fonts {
++        Fonts::Own => doc.update_dict(page, |d| d.set(key, Object::Dict(res))).unwrap(),
++        Fonts::Shared => {
++            let font = doc.resolve(res.get(b"Font").unwrap()).as_ref().clone();
++            let font = doc.add(font);
++            res.set(b"Font".to_vec(), Object::Ref(font));
++            doc.update_dict(page, |d| d.set(key, Object::Dict(res))).unwrap();
++        }
++        Fonts::AllShared => {
++            let all = doc.add(Object::Dict(res));
++            doc.update_dict(page, |d| d.set(key, Object::Ref(all))).unwrap();
++        }
++        Fonts::Inherited => {
++            doc.update_dict(page, |d| drop(d.remove(&key))).unwrap();
++            doc.update_dict(d.reference(b"Parent").unwrap(), |d| d.set(key, Object::Dict(res))).unwrap();
++        }
++    }
++    Arc::new(pdfcraft_cos::write_full(&doc, &pdfcraft_cos::SaveOptions::default()).unwrap())
++}
++
++/// A page with three lines, each a paragraph of its own.
++fn three_lines(packed: Packed) -> Arc<Vec<u8>> {
++    let one = "BT /F1 24 Tf 20 150 Td (Page 1) Tj ET";
++    let three = "BT /F1 12 Tf 20 250 Td (First line) Tj ET BT /F1 12 Tf 20 150 Td (Second line) Tj ET BT /F1 12 Tf 20 50 Td (Third line) Tj ET";
++    let mut doc = Cos::open(Arc::new(fixture(1))).unwrap();
++    let Object::Stream(s) = (*doc.get(ObjRef::new(5, 0))).clone() else { panic!() };
++    assert_eq!(s.decoded().unwrap(), one.as_bytes());
++    let packed = content(packed, three.as_bytes());
++    let Object::Stream(s) = &packed else { panic!() };
++    assert_eq!(s.decoded().unwrap(), three.as_bytes());
++    doc.set(ObjRef::new(5, 0), packed);
++    Arc::new(pdfcraft_cos::write_full(&doc, &pdfcraft_cos::SaveOptions::default()).unwrap())
++}
++
++#[test]
++fn bands_are_apart_and_below_what_chrome_reads() {
++    let (a, b) = (band("a", []), band("b", ["a"]));
++    assert_ne!(a, b);
++    // The same name twice, as when someone reloads the page: a band of its own all the same.
++    assert_ne!(band("a", ["a"]), a);
++    for i in 0..2_000 {
++        let from = band(&format!("connection {i}"), []);
++        assert!(from >= BAND_FROM && from + BAND <= 4_194_304);
++    }
++}
++
++#[test]
++fn comments_on_one_page_at_once_both_stay_and_a_clean_copy_stays_clean() {
++    let mut room = Room::of(&Arc::new(fixture(2)), 3);
++    room.apply(0, note(0, "from A (with \\ and ) in it)"));
++    room.apply(1, note(0, "from B: naïve 日本"));
++    room.share(0);
++    room.share(1);
++    room.settle();
++    for who in 0..3 {
++        let mut c = room.comments(who);
++        c.sort();
++        assert_eq!(c, ["from A (with \\ and ) in it)", "from B: naïve 日本"], "copy {who}");
++    }
++    room.assert_same("comments");
++    assert!(!room.copies[2].s.get(room.copies[2].id).unwrap().dirty, "someone else's comments are theirs to save");
++    assert!(room.copies[0].s.get(room.copies[0].id).unwrap().dirty);
++}
++
++#[test]
++fn undo_takes_back_only_this_persons_change() {
++    let mut room = Room::of(&Arc::new(fixture(2)), 2);
++    room.apply(0, note(0, "A"));
++    room.settle();
++    room.apply(1, note(0, "B"));
++    room.apply(1, Edit::RotatePages { pages: vec![1], degrees: 90 });
++    room.settle();
++    let c = &mut room.copies[0];
++    c.s.undo(c.id).unwrap();
++    room.settle();
++    for who in 0..2 {
++        assert_eq!(room.comments(who), ["B"], "copy {who}");
++        assert_eq!(room.copies[who].s.get(room.copies[who].id).unwrap().info.pages[1].rotation, 90);
++    }
++    let c = &mut room.copies[0];
++    c.s.redo(c.id).unwrap();
++    room.settle();
++    assert_eq!(room.comments(1).len(), 2);
++    room.assert_same("undo and redo");
++}
++
++#[test]
++fn pages_added_and_deleted_at_once_are_counted_for_everyone() {
++    let mut room = Room::of(&Arc::new(fixture(4)), 2);
++    room.apply(0, Edit::InsertBlankPage { at: 1, width: 200.0, height: 300.0 });
++    room.apply(1, Edit::DeletePages { pages: vec![2] });
++    room.apply(1, Edit::InsertBlankPage { at: 3, width: 200.0, height: 300.0 });
++    room.settle();
++    room.assert_same("pages");
++    for who in 0..2 {
++        assert_eq!(room.texts(who), ["Page 1", "", "Page 2", "Page 4", ""], "copy {who}");
++    }
++}
++
++#[test]
++fn deleting_every_page_together_leaves_one() {
++    let mut room = Room::of(&Arc::new(fixture(2)), 2);
++    room.apply(0, Edit::DeletePages { pages: vec![0] });
++    room.apply(1, Edit::DeletePages { pages: vec![1] });
++    room.settle();
++    room.assert_same("deleted");
++    assert_eq!(room.texts(0), ["Page 2"], "the deletion numbered first");
++    assert_eq!(room.texts(1), ["Page 2"]);
++}
++
++#[test]
++fn two_paragraphs_of_one_page_edited_at_once_both_change() {
++    PACKED.into_iter().for_each(two_paragraphs_at_once);
++}
++
++fn two_paragraphs_at_once(packed: Packed) {
++    let mut room = Room::of(&three_lines(packed), 2);
++    let edit = |room: &mut Room, who: usize, was: &str, now: &str| {
++        let c = &room.copies[who];
++        let blocks = c.s.get(c.id).unwrap().text_blocks(0);
++        let block =
++            blocks.iter().position(|b| b.text == was).unwrap_or_else(|| panic!("{was}: {:?}", blocks.iter().map(|b| &b.text).collect::<Vec<_>>()));
++        room.apply(who, Edit::EditTextBlock { page: 0, block, text: now.into(), style: Default::default() });
++    };
++    edit(&mut room, 0, "First line", "Opening line");
++    edit(&mut room, 1, "Third line", "Closing words");
++    room.settle();
++    room.assert_same("typing");
++    for who in 0..2 {
++        let t = room.texts(who).remove(0);
++        assert!(t.contains("Opening line") && t.contains("Second line") && t.contains("Closing words"), "{packed:?}, copy {who}: {t}");
++    }
++    // Added text on the same page, at once.
++    room.apply(0, text(0, 100.0, "Added by A"));
++    room.apply(1, text(0, 200.0, "Added by B"));
++    room.settle();
++    room.assert_same("added text");
++    for who in 0..2 {
++        let t = room.texts(who).remove(0);
++        assert!(t.contains("Added by A") && t.contains("Added by B"), "{packed:?}, copy {who}: {t}");
++    }
++}
++
++/// Text no font on the page has: each edit adds one, under the first name that is free.
++#[test]
++fn two_people_who_each_add_a_font_keep_both() {
++    for fonts in FONTS {
++        let mut room = Room::of(&with_fonts(three_lines(Packed::Flate), fonts), 2);
++        let edit = |room: &mut Room, who: usize, was: &str, now: &str| {
++            let c = &room.copies[who];
++            let block = c.s.get(c.id).unwrap().text_blocks(0).iter().position(|b| b.text == was).unwrap();
++            room.apply(who, Edit::EditTextBlock { page: 0, block, text: now.into(), style: Default::default() });
++        };
++        let read = |room: &Room, who: usize| -> Vec<String> {
++            let c = &room.copies[who];
++            c.s.get(c.id).unwrap().text_blocks(0).iter().map(|b| b.text.clone()).collect()
++        };
++        edit(&mut room, 0, "First line", "Первая строка");
++        edit(&mut room, 1, "Third line", "Другие слова");
++        room.settle();
++        room.assert_same(&format!("{fonts:?}"));
++        for who in 0..2 {
++            assert_eq!(read(&room, who), ["Первая строка", "Second line", "Другие слова"], "{fonts:?}, copy {who}");
++        }
++        // The one who undoes takes back their own font with their text, and nobody else's.
++        let c = &mut room.copies[0];
++        c.s.undo(c.id).unwrap();
++        room.settle();
++        room.assert_same(&format!("{fonts:?}, undone"));
++        for who in 0..2 {
++            assert_eq!(read(&room, who), ["First line", "Second line", "Другие слова"], "{fonts:?}, undone, copy {who}");
++        }
++        // The other's next edit, made with the page as it is now, stays past another undo.
++        edit(&mut room, 0, "First line", "Снова первая");
++        room.settle();
++        edit(&mut room, 1, "Second line", "Вторая строка");
++        room.settle();
++        let c = &mut room.copies[0];
++        c.s.undo(c.id).unwrap();
++        room.settle();
++        room.assert_same(&format!("{fonts:?}, undone again"));
++        assert_eq!(read(&room, 0), ["First line", "Вторая строка", "Другие слова"], "{fonts:?}, undone again");
++    }
++}
++
++#[test]
++fn form_fields_added_and_filled_in_by_two_people() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    let field = |name: &str, y: f64| Edit::AddField {
++        page: 0,
++        rect: [20.0, y, 120.0, y + 20.0],
++        kind: NewField::Text { multiline: false },
++        name: Some(name.into()),
++    };
++    room.apply(0, field("A", 100.0));
++    room.settle();
++    room.apply(0, field("B", 50.0));
++    room.apply(1, field("C", 200.0));
++    room.settle();
++    room.apply(0, Edit::SetFieldValue { name: "A".into(), value: FieldValue::Text("one".into()) });
++    room.apply(1, Edit::SetFieldValue { name: "C".into(), value: FieldValue::Text("two".into()) });
++    room.settle();
++    room.assert_same("form");
++    for c in &room.copies {
++        let form = c.s.get(c.id).unwrap().form.clone();
++        let mut values: Vec<_> = form.iter().map(|f| (f.name.as_str(), f.value.join(""))).collect();
++        values.sort();
++        assert_eq!(values, [("A", "one".to_string()), ("B", String::new()), ("C", "two".to_string())]);
++    }
++}
++
++/// `SECRET`'s bytes anywhere in the file, in any stream of any revision.
++fn holds(bytes: &[u8], word: &str) -> bool {
++    let has = |b: &[u8]| b.windows(word.len()).any(|w| w == word.as_bytes());
++    has(bytes)
++        || bytes.windows(6).enumerate().filter(|(_, w)| *w == b"stream").any(|(i, _)| {
++            let data = &bytes[i + 6..];
++            let data = data.strip_prefix(b"\r").unwrap_or(data);
++            let data = data.strip_prefix(b"\n").unwrap_or(data);
++            Stream::from_raw([(b"Filter".to_vec(), name(b"FlateDecode"))].into_iter().collect(), data.to_vec()).decoded().is_ok_and(|d| has(&d))
++        })
++}
++
++#[test]
++fn what_someone_redacted_is_gone_from_everyones_next_save() {
++    let mut room = Room::of(&Arc::new(fixture(2)), 2);
++    // B has undo steps from before the redaction, and unsaved changes.
++    room.apply(1, note(1, "B"));
++    room.apply(0, redaction(0));
++    room.settle();
++    room.apply(0, Edit::ApplyRedactions { pages: None });
++    // B changes the words around it at the same moment.
++    room.apply(1, text(0, 20.0, "Beside it"));
++    room.settle();
++    room.assert_same("redaction");
++    for who in 0..2 {
++        assert!(!room.texts(who)[0].contains("Page 1"), "copy {who}: {:?}", room.texts(who));
++    }
++    let bytes = room.save(1);
++    assert!(!holds(&bytes, "(Page 1)"), "B's file still holds what A redacted");
++    assert!(holds(&bytes, "(Page 2)"), "the check sees the text that stays");
++    // Nor does undoing B's own changes bring it back.
++    let c = &mut room.copies[1];
++    while c.s.undo(c.id).is_ok() {}
++    let bytes = room.save(1);
++    assert!(!holds(&bytes, "(Page 1)"), "after undo");
++    assert!(!room.texts(0)[0].contains("Page 1"));
++}
++
++#[test]
++fn a_page_someone_deleted_is_gone_from_everyones_next_save() {
++    let mut room = Room::of(&Arc::new(fixture(3)), 2);
++    room.apply(0, Edit::DeletePages { pages: vec![1] });
++    room.settle();
++    room.apply(1, note(0, "B"));
++    let bytes = room.save(1);
++    assert!(!holds(&bytes, "(Page 2)"));
++    // Someone who opens that file works with the others by the same numbers.
++    room.join();
++    room.apply(2, note(1, "late"));
++    room.apply(0, note(1, "early"));
++    room.settle();
++    room.assert_same("after a full save");
++    assert_eq!(room.comments(2).len(), 3);
++    // A takes the deletion back: the page is no longer in the late one's file, so it is sent.
++    let c = &mut room.copies[0];
++    c.s.undo(c.id).unwrap();
++    c.s.undo(c.id).unwrap();
++    room.settle();
++    room.assert_same("the page is back");
++    assert_eq!(room.texts(2), ["Page 1", "Page 2", "Page 3"]);
++}
++
++#[test]
++fn a_picture_too_big_for_one_edit_arrives_in_pieces() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    // Noise, so it doesn't compress.
++    let mut seed = 7_u32;
++    let data: Vec<u8> = (0..700_000)
++        .map(|_| {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 24) as u8
++        })
++        .collect();
++    let c = &mut room.copies[0];
++    let mut dict = Dict::new();
++    dict.set(b"Type".to_vec(), name(b"XObject"));
++    dict.set(b"Subtype".to_vec(), name(b"Image"));
++    let editor = c.s.doc_mut(c.id).unwrap().editor.as_mut().unwrap();
++    let picture = editor.cos.add(Object::Stream(Stream::from_raw(dict, data.clone())));
++    let page = pdfcraft_model::pages(&editor.cos)[0].obj;
++    editor.cos.update_dict(page, |d| d.set(b"Pic".to_vec(), Object::Ref(picture))).unwrap();
++    c.s.doc_mut(c.id).unwrap().generation += 1;
++    room.share(0);
++    assert!(room.copies[0].out.len() > 5, "{} edits", room.copies[0].out.len());
++    // B shares in the middle of it, and part of it comes twice.
++    room.number(0, 3);
++    room.receive(1, 2);
++    room.apply(1, note(0, "meanwhile"));
++    room.share(1);
++    room.number(1, 1);
++    let again = room.log[1].clone();
++    room.log.push(again);
++    room.settle();
++    room.assert_same("picture");
++    let c = &room.copies[1];
++    let Object::Stream(s) = &*c.s.get(c.id).unwrap().editor.as_ref().unwrap().cos.get(picture) else { panic!("the picture") };
++    assert!(*s.raw == data[..], "byte for byte");
++}
++
++#[test]
++fn security_and_revert_wait_until_nobody_else_is_there() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    let protect = || Edit::Protect(Protection { open_password: Some("pw".into()), ..Protection::default() });
++    let c = &mut room.copies[0];
++    assert!(matches!(c.s.apply(c.id, protect()), Err(EditError::Invalid(m)) if m == NOT_WITH_OTHERS));
++    let batch = Edit::Batch { label: "x".into(), edits: vec![protect()] };
++    assert!(c.s.apply(c.id, batch).is_err());
++    assert!(c.s.revert(c.id).is_err());
++    c.s.live_others(c.id, false);
++    c.s.apply(c.id, protect()).unwrap();
++    // Someone comes before it is saved: their edits go in, and the protection stays.
++    c.s.live_others(c.id, true);
++    room.apply(1, note(0, "B"));
++    room.settle();
++    assert_eq!(room.comments(0), ["B"]);
++    let bytes = room.save(0);
++    assert!(Cos::open(bytes).is_err(), "still protected");
++    // And one who opens the protected file edits with the others.
++    room.join();
++    room.apply(2, text(0, 100.0, "late"));
++    room.apply(1, note(0, "again"));
++    room.settle();
++    assert_eq!(room.comments(2).len(), 2);
++    assert!((0..3).all(|who| room.texts(who)[0].contains("late")));
++}
++
++#[test]
++fn an_edit_the_room_refused_goes_and_one_not_sent_stays() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    room.apply(0, note(0, "refused"));
++    room.share(0);
++    let (edit, _) = room.copies[0].out.pop_front().unwrap();
++    let c = &mut room.copies[0];
++    assert!(c.s.live_receive(c.id, vec![LiveEdit::Dropped(edit)], &mut |_| None).unwrap());
++    assert!(room.comments(0).is_empty());
++    // Not in the room for a moment: the change is kept, and goes the next time.
++    room.apply(0, note(0, "kept"));
++    let c = &mut room.copies[0];
++    c.s.live_share(c.id, &mut |_| None);
++    assert!(c.s.live_changed(c.id));
++    room.apply(1, note(0, "B"));
++    room.share(1);
++    room.number(1, 1);
++    room.receive(0, 1);
++    assert_eq!(room.comments(0).len(), 2);
++    room.settle();
++    room.assert_same("sent later");
++    assert_eq!(room.comments(1).len(), 2);
++}
++
++#[test]
++fn an_edit_that_cannot_be_read_changes_nothing() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 1);
++    let c = &mut room.copies[0];
++    for bad in ["", "{}", "[[/W 1]]", "[[/Q 1 0]]", "[[/E 2 0 [[[/Kids] /L 5]]]]", "[[/T [[[/Root] /X]", "[[/B (a) 10 5 (!!)]]"] {
++        assert!(!c.s.live_receive(c.id, vec![LiveEdit::Theirs(bad.into())], &mut |_| None).unwrap(), "{bad}");
++    }
++    // One that would leave no document is refused, and the document stays.
++    let root = Item::Trailer(vec![Step { path: vec![b"Root".to_vec()], what: What::Set(Object::Int(1)) }]);
++    let (payload, _) = encode(vec![root], &mut String::new).remove(0);
++    let _ = c.s.live_receive(c.id, vec![LiveEdit::Theirs(payload)], &mut |_| None);
++    assert_eq!(room.texts(0), ["Page 1"]);
++}
++
++/// Random work by three people, with edits on their way for random times, saves and late
++/// comers: everyone ends with the same document.
++fn random_work(seed: u64) {
++    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
++    let mut roll = move |n: usize| {
++        state ^= state << 13;
++        state ^= state >> 7;
++        state ^= state << 17;
++        (state % n as u64) as usize
++    };
++    let mut room = Room::of(
++        &if seed.is_multiple_of(2) {
++            Arc::new(fixture(4))
++        } else {
++            with_fonts(three_lines(PACKED[seed as usize / 2 % 4]), FONTS[seed as usize / 8 % 4])
++        },
++        3,
++    );
++    for step in 0..45 {
++        let who = roll(room.copies.len());
++        let c = &mut room.copies[who];
++        let d = c.s.get(c.id).unwrap();
++        let (pages, notes) = (d.info.pages.len(), d.info.annotations.iter().map(|a| (a.page, a.index)).collect::<Vec<_>>());
++        let page = roll(pages);
++        let edit = match roll(14) {
++            0 | 1 => Some(note(page, &format!("{seed}.{step} by {who}"))),
++            2 if !notes.is_empty() => {
++                let (page, index) = notes[roll(notes.len())];
++                Some(Edit::DeleteAnnotation { page, index })
++            }
++            3 if !notes.is_empty() => {
++                let (page, index) = notes[roll(notes.len())];
++                Some(Edit::SetAnnotationContents { page, index, text: format!("changed {step}") })
++            }
++            4 => Some(Edit::InsertBlankPage { at: roll(pages + 1), width: 200.0, height: 300.0 }),
++            5 if pages > 2 => Some(Edit::DeletePages { pages: vec![page] }),
++            6 => Some(Edit::RotatePages { pages: vec![page], degrees: 90 }),
++            7 => Some(Edit::MovePages { pages: vec![page], to: roll(pages) }),
++            8 => Some(text(page, 20.0 + 10.0 * roll(20) as f64, &format!("text {step}"))),
++            9 => {
++                let blocks = d.text_blocks(page);
++                (!blocks.is_empty()).then(|| Edit::EditTextBlock {
++                    page,
++                    block: roll(blocks.len()),
++                    // Some of it needs a font no page has.
++                    text: if step % 3 == 0 { format!("слова {step}") } else { format!("words {step}") },
++                    style: Default::default(),
++                })
++            }
++            10 => Some(Edit::SetInfo { key: "Title".into(), value: format!("Title {step}") }),
++            11 => Some(Edit::DuplicatePages { pages: vec![page], at: None }),
++            12 => {
++                let _ = if roll(3) == 0 { c.s.redo(c.id) } else { c.s.undo(c.id) };
++                None
++            }
++            _ => None,
++        };
++        if let Some(edit) = edit {
++            // Some don't apply to what a page has become (no text to edit there, say).
++            let _ = c.s.apply(c.id, edit);
++        }
++        for _ in 0..roll(4) {
++            let who = roll(room.copies.len());
++            match roll(3) {
++                0 => room.share(who),
++                1 => {
++                    let n = 1 + roll(3);
++                    room.number(who, n);
++                }
++                _ => {
++                    let n = 1 + roll(4);
++                    room.receive(who, n);
++                }
++            }
++        }
++        if roll(15) == 0 {
++            let who = roll(room.copies.len());
++            room.save(who);
++            // The save's own date may need an /Info, which the others get.
++            room.settle();
++            room.assert_same(&format!("seed {seed}, saved at {step}"));
++            if room.copies.len() < 5 {
++                room.join();
++            }
++        }
++    }
++    room.settle();
++    room.assert_same(&format!("seed {seed}"));
++    let bytes = room.save(0);
++    let mut s = Session::new();
++    let id = s.open("again.pdf", None, bytes, None).unwrap();
++    assert_eq!(page_texts(&s, id), room.texts(1), "seed {seed}: the saved file");
++}
++
++/// `ROUNDS` runs more of them, `SEED` one.
++#[test]
++fn random_work_by_several_people_ends_the_same_for_everyone() {
++    let rounds = std::env::var("ROUNDS").map_or(60, |n| n.parse().unwrap());
++    std::thread::scope(|threads| {
++        for from in 0..6 {
++            threads.spawn(move || match std::env::var("SEED") {
++                Ok(seed) if from == 0 => random_work(seed.parse().unwrap()),
++                Ok(_) => {}
++                Err(_) => (from..rounds).step_by(6).for_each(random_work),
++            });
++        }
++    });
++}
+diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
+index cc2df66..39b82b5 100644
+--- a/crates/engine/src/document.rs
++++ b/crates/engine/src/document.rs
+@@ -46,6 +46,8 @@ pub struct Document {
+     pub(crate) captions: Arc<StatusCaptions>,
+     pub(crate) sig_cache: Arc<pdfcraft_sign::DigestCache>,
+     pub(crate) editor: Option<Editor>,
++    /// Its part in a room of the EASI editors hub, while others can edit it too.
++    pub(crate) live_edit: Option<Box<crate::collab::Live>>,
+     pub(crate) config: RenderConfig,
+     /// What field scripts printed or asked for (see [`Session::take_js_output`]).
+     pub(crate) js_output: js::JsOutput,
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index fcfc5e6..80ba890 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -20,6 +20,7 @@ pub mod camera;
+ pub mod camera_clean;
+ pub mod camera_edges;
+ pub mod catalog;
++pub mod collab;
+ pub mod commands;
+ mod comments;
+ pub mod compare;
+diff --git a/crates/engine/src/open.rs b/crates/engine/src/open.rs
+index 88f8945..e702dba 100644
+--- a/crates/engine/src/open.rs
++++ b/crates/engine/src/open.rs
+@@ -395,6 +395,7 @@ impl Session {
+             captions: context.captions.clone(),
+             sig_cache,
+             editor,
++            live_edit: None,
+             config,
+             js_output: Default::default(),
+             js_runtime: Default::default(),
+diff --git a/crates/engine/src/session/editing.rs b/crates/engine/src/session/editing.rs
+index 01d7754..828a059 100644
+--- a/crates/engine/src/session/editing.rs
++++ b/crates/engine/src/session/editing.rs
+@@ -144,6 +144,7 @@ impl Session {
+         let highlight = self.field_highlight;
+         let xfa_time_scale = self.xfa_time_scale.unwrap_or(1);
+         let doc = self.doc_mut(id)?;
++        doc.allow_edit(&edit)?;
+         // An edit must never read globals from a completed-but-unapplied button invocation.
+         // Fork its realm before any edit-triggered calculation, even if the edit later fails.
+         #[cfg(not(target_arch = "wasm32"))]
+@@ -176,6 +177,7 @@ impl Session {
+             return Ok(None);
+         }
+         let mut next = editor.cos.clone();
++        crate::collab::before_edit(doc.live_edit.as_deref(), &mut next);
+         if !js_off && uses_scripts(&edit) {
+             let mut runner = js::JsRunner::new(&next, &name, highlight);
+             runner.runtime = doc.js_runtime.clone();
+@@ -349,6 +351,7 @@ impl Session {
+         if cx.redaction_identification != pdfcraft_redact::Identification::default() {
+             notices.push(EditNotice::RedactionIdentification(cx.redaction_identification));
+         }
++        crate::collab::after_edit(doc.live_edit.as_deref_mut(), &editor.cos, &mut next);
+         let previous = std::mem::replace(&mut editor.cos, next);
+         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
+         let previous_keys = std::mem::replace(&mut editor.keys, keys);
+@@ -401,6 +404,18 @@ impl Session {
+         Ok(cx.prepared)
+     }
+ 
++    /// The view data again after the others' edits in a room went in (EASI live editing).
++    pub(crate) fn refresh_live(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
++        guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)))
++    }
++
++    /// The scripts' own objects follow a document the others' edits changed from `previous`.
++    pub(crate) fn live_scripts_follow(doc: &Document, previous: &pdfcraft_cos::Document) {
++        if let Some(editor) = doc.editor.as_ref() {
++            sync_script_history(doc, previous, &editor.cos);
++        }
++    }
++
+     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
+     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
+         let doc = self.doc_mut(id)?;
+diff --git a/crates/engine/src/session/save.rs b/crates/engine/src/session/save.rs
+index de06b8c..9523735 100644
+--- a/crates/engine/src/session/save.rs
++++ b/crates/engine/src/session/save.rs
+@@ -19,18 +19,24 @@ impl Session {
+             return Ok(editor.saved.clone());
+         }
+         // What the user removed again before saving (a cleared redaction mark) stays out of the file.
+-        let opts = SaveOptions { mod_date: self.now().map(pdfcraft_cos::pdf_date), drop_unlinked: true, ..SaveOptions::default() };
++        let opts = SaveOptions {
++            mod_date: self.now().map(pdfcraft_cos::pdf_date),
++            drop_unlinked: true,
++            keep_numbers: doc.keep_numbers(),
++            ..SaveOptions::default()
++        };
+         // A restored snapshot can be based on an earlier revision. Append to the last saved
+         // file so that revision stays in the chain. A full rewrite (redaction, new encryption,
+         // a reconstructed file) still writes the current graph on its own.
+         let rewrite = editor.cos.full_save_required() || editor.cos.encryption_changed() || editor.cos.revisions().is_empty();
+-        let cos = writable(&editor.cos)?;
++        let cos = doc.numbered(writable(&editor.cos)?);
+         guard(|| {
+             if on_saved || rewrite {
+                 write_incremental(&cos, &opts)
+             } else {
+                 let mut base = pdfcraft_cos::Document::open_with_password(editor.saved.clone(), editor.saved_keys.reopen.as_deref())?;
+                 base.overlay_changes_from(&cos)?;
++                base.set_add_from(cos.add_from());
+                 write_incremental(&base, &opts)
+             }
+         })
+@@ -46,8 +52,8 @@ impl Session {
+             return Err(EditError::Signed);
+         }
+         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
+-        let opts = SaveOptions { mod_date: self.now().map(pdfcraft_cos::pdf_date), ..SaveOptions::default() };
+-        let cos = writable(&editor.cos)?;
++        let opts = SaveOptions { mod_date: self.now().map(pdfcraft_cos::pdf_date), keep_numbers: doc.keep_numbers(), ..SaveOptions::default() };
++        let cos = doc.numbered(writable(&editor.cos)?);
+         guard(|| write_full(&cos, &opts)).map_err(EditError::Write)?.map(Arc::new).map_err(|e| EditError::Write(e.to_string()))
+     }
+ 
+@@ -89,6 +95,11 @@ impl Session {
+                 renumbered = true;
+                 crate::js::replace_runtime(&mut doc.js_runtime);
+             }
++            // The save itself isn't an edit for the others; what it wrote is.
++            if let Some(live) = doc.live_edit.as_mut() {
++                live.note(&mut editor.cos);
++                live.rebase(&reopened);
++            }
+             editor.cos = reopened;
+             pdfcraft_forms::restore_password_values(&mut editor.cos, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
+             if !typed.is_empty() && doc.info.xfa.is_some() {
+@@ -147,6 +158,7 @@ impl Session {
+     /// File ▸ Revert: back to the last saved version (or the file as opened). Undo history is
+     /// cleared, as in Acrobat, and the document's opening scripts run again.
+     pub fn revert(&mut self, id: DocId) -> Result<(), EditError> {
++        self.get(id).ok_or(EditError::NoDocument)?.alone()?;
+         self.invalidate_javascript(id);
+         let doc = self.doc_mut(id)?;
+         let editor = doc.editor.as_mut().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
+@@ -332,6 +344,7 @@ impl Session {
+     /// `opts.date` takes the session clock.
+     pub fn sign(&self, doc: DocId, id: &pdfcraft_sign::DigitalId, mut opts: SignOptions) -> Result<Arc<Vec<u8>>, EditError> {
+         let d = self.get(doc).ok_or(EditError::NoDocument)?;
++        d.alone()?;
+         // Encrypted documents are signed under their permissions (the signer checks them).
+         let editor = d.editor.as_ref().ok_or_else(|| EditError::ReadOnly(d.read_only_reason.clone().unwrap_or_default()))?;
+         if opts.date.is_empty() {
+@@ -352,6 +365,7 @@ impl Session {
+         tsa: &dyn pdfcraft_sign::TimestampAuthority,
+     ) -> Result<Arc<Vec<u8>>, EditError> {
+         let d = self.get(doc).ok_or(EditError::NoDocument)?;
++        d.alone()?;
+         let editor = d.editor.as_ref().ok_or_else(|| EditError::ReadOnly(d.read_only_reason.clone().unwrap_or_default()))?;
+         if opts.date.is_empty() {
+             opts.date = self.signing_date();
+@@ -367,6 +381,7 @@ impl Session {
+     /// current state. An empty `date` takes the session clock; the transport is the caller's.
+     pub fn timestamp_document(&self, doc: DocId, tsa: &dyn pdfcraft_sign::TimestampAuthority, date: String) -> Result<Arc<Vec<u8>>, EditError> {
+         let d = self.get(doc).ok_or(EditError::NoDocument)?;
++        d.alone()?;
+         let editor = d.editor.as_ref().ok_or_else(|| EditError::ReadOnly(d.read_only_reason.clone().unwrap_or_default()))?;
+         let date = if date.is_empty() { self.signing_date() } else { date };
+         let cos = writable(&editor.cos)?;
+@@ -379,6 +394,7 @@ impl Session {
+     /// (PAdES B-LT): an incremental update that never rewrites signed bytes.
+     pub fn embed_ltv(&self, doc: DocId, evidence: &pdfcraft_sign::dss::Evidence) -> Result<Arc<Vec<u8>>, EditError> {
+         let d = self.get(doc).ok_or(EditError::NoDocument)?;
++        d.alone()?;
+         let editor = d.editor.as_ref().ok_or_else(|| EditError::ReadOnly(d.read_only_reason.clone().unwrap_or_default()))?;
+         let cos = writable(&editor.cos)?;
+         let embedded = Arc::new(pdfcraft_sign::dss::embed(&cos, evidence)?);
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index daa225a..dd5fe19 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -422,6 +422,7 @@ impl PdfCraftApp {
+             host_save: None,
+             host_dirty: None,
+             host_names: Default::default(),
++            live_edit: Default::default(),
+             os_events: None,
+             close_guard: None,
+             close_guard_dialog: None,
+@@ -756,7 +757,10 @@ impl eframe::App for PdfCraftApp {
+         easi_collab::pump();
+         #[cfg(not(target_arch = "wasm32"))]
+         self.update_logic(ctx);
+-        self.guarded_frame(ctx, |app| app.logic_unguarded(ctx));
++        self.guarded_frame(ctx, |app| {
++            app.live_sync(ctx);
++            app.logic_unguarded(ctx);
++        });
+         self.run_close_path(ctx);
+     }
+ 
+diff --git a/crates/ui-egui/src/canvas/navigation.rs b/crates/ui-egui/src/canvas/navigation.rs
+index 128f6eb..7285256 100644
+--- a/crates/ui-egui/src/canvas/navigation.rs
++++ b/crates/ui-egui/src/canvas/navigation.rs
+@@ -202,7 +202,7 @@ impl DocView {
+ 
+     /// The user-space point of the current page at the window's top-left as far as pages go (past
+     /// the side gutter) in the last pass, if that page was drawn.
+-    fn place_at_corner(&self, info: &DocInfo) -> Option<[f32; 2]> {
++    pub(crate) fn place_at_corner(&self, info: &DocInfo) -> Option<[f32; 2]> {
+         let page = self.view.current;
+         let xf = self.page_xform(page)?;
+         let side = self.spacing.as_ref().map_or(0.0, |spacing| spacing.side as f32);
+diff --git a/crates/ui-egui/src/editing.rs b/crates/ui-egui/src/editing.rs
+index d4dc91f..49c71c1 100644
+--- a/crates/ui-egui/src/editing.rs
++++ b/crates/ui-egui/src/editing.rs
+@@ -394,15 +394,7 @@ impl PdfCraftApp {
+         if !self.close_text_editors(ctx, i, id) {
+             return;
+         }
+-        let target_image = self.views.get(i).and_then(|v| v.session.image_selection.as_ref()).and_then(|s| {
+-            let doc = self.session.get(id)?;
+-            let images = doc.page_images(s.page);
+-            let target = images.get(s.index).cloned()?;
+-            let ambiguous =
+-                images.iter().filter(|img| img.name == target.name && img.object == target.object && rect_matches(img.rect, target.rect)).count() > 1;
+-            Some((s.page, target, ambiguous))
+-        });
+-        let had_selection = self.views.get(i).and_then(|v| v.session.image_selection.as_ref()).is_some();
++        let image = self.selected_image(i, id);
+         let result = if undo { self.session.undo(id) } else { self.session.redo(id) };
+         match result {
+             Ok(label) => {
+@@ -411,12 +403,7 @@ impl PdfCraftApp {
+                 {
+                     view.document_changed(ctx, &doc.info);
+                     view.session.picked_image = None;
+-                    if let Some((page, target, ambiguous_before)) = target_image {
+-                        let page_images = doc.page_images(page);
+-                        re_resolve_image_selection(view, page, &target, ambiguous_before, &page_images);
+-                    } else if had_selection {
+-                        view.session.image_selection = None;
+-                    }
++                    keep_image_selection(view, doc, image);
+                 }
+                 if let Some(view) = self.views.get_mut(i) {
+                     view.session.comments.history_stepped();
+@@ -1171,6 +1158,29 @@ fn rect_matches(a: [f64; 4], b: [f64; 4]) -> bool {
+     a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-3)
+ }
+ 
++/// A page's picture, and whether another on the page looks the same: what a selection of it is
++/// found by after the document changed.
++pub(crate) type SelectedImage = (usize, pdfcraft_engine::PageImage, bool);
++
++impl PdfCraftApp {
++    /// The picture selected in tab `i` of document `id`.
++    pub(crate) fn selected_image(&self, i: usize, id: pdfcraft_engine::DocId) -> Option<SelectedImage> {
++        let s = self.views.get(i)?.session.image_selection.as_ref()?;
++        let images = self.session.get(id)?.page_images(s.page);
++        let target = images.get(s.index).cloned()?;
++        let alike = images.iter().filter(|img| img.name == target.name && img.object == target.object && rect_matches(img.rect, target.rect)).count();
++        Some((s.page, target, alike > 1))
++    }
++}
++
++/// After the document changed: `view` selects the picture it did before, or none.
++pub(crate) fn keep_image_selection(view: &mut crate::DocView, doc: &pdfcraft_engine::Document, was: Option<SelectedImage>) {
++    match was {
++        Some((page, target, ambiguous)) => re_resolve_image_selection(view, page, &target, ambiguous, &doc.page_images(page)),
++        None => view.session.image_selection = None,
++    }
++}
++
+ fn re_resolve_image_selection(
+     view: &mut crate::DocView,
+     page: usize,
+diff --git a/crates/ui-egui/src/editing/save.rs b/crates/ui-egui/src/editing/save.rs
+index b03a76e..3ebc086 100644
+--- a/crates/ui-egui/src/editing/save.rs
++++ b/crates/ui-egui/src/editing/save.rs
+@@ -560,6 +560,7 @@ impl PdfCraftApp {
+             return None;
+         };
+         self.run_document_actions(ctx, id, pdfcraft_engine::js::DocumentScriptEvent::WillSave);
++        self.live_flush(ctx, id);
+         let bytes = if full { self.session.save_full_bytes(id) } else { self.session.save_bytes(id) };
+         match bytes.and_then(|b| self.session.check_save(id, &b).map(|()| b)) {
+             Ok(b) => Some((name, b)),
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 5e19c3d..ad7e62b 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -55,6 +55,7 @@ pub use edit_text_ui::{CropMode, ImageSelection};
+ mod editing;
+ mod home;
+ mod hotbar;
++pub mod live_edit;
+ mod panels;
+ pub mod panes;
+ pub mod tab_group;
+@@ -547,6 +548,8 @@ pub struct PdfCraftApp {
+     pub host_dirty: Option<HostDirtyFn>,
+     /// File names the embedding page gave the active document (web, see [`NameInbox`]).
+     pub host_names: NameInbox,
++    /// The document others edit too, through the EASI editors hub.
++    pub(crate) live_edit: live_edit::Shared,
+     /// Requests from the operating system, polled at the start of every frame's logic (macOS Apple
+     /// events: files opened from the Finder, Open With or the Dock, and quit).
+     pub os_events: Option<Box<dyn Fn()>>,
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+new file mode 100644
+index 0000000..e2a4af1
+--- /dev/null
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -0,0 +1,204 @@
++//! EASI live editing (EASW-647): the shared PDF and the room's edits.
++//!
++//! Once a frame, before the logic pass:
++//! - what changed in the shared document since it was last shared goes to the room as this
++//!   person's edits, at most every [`SHARE_EVERY`] seconds;
++//! - the others' edits, in the room's order, go into it ([`Session::live_receive`]) and the
++//!   tab shows them, with the reader kept on the page they were on.
++//!
++//! The others' edits wait while something open here points into the document as it is: a pointer
++//! drag, a paragraph or new text being typed, a form field's typing, a dialog. Leaving it lets
++//! them in, and so does a save ([`PdfCraftApp::live_flush`]): the room is told a save holds every
++//! edit that reached this copy, waiting or not.
++//!
++//! A big document is read again after each round of edits, so they go in as often as that takes.
++
++use pdfcraft_engine::DocId;
++use pdfcraft_engine::collab::{LiveEdit, band};
++use pdfcraft_render::{Annotation, DestView};
++use web_time::Instant;
++
++use crate::PdfCraftApp;
++
++/// Seconds between two shares of this person's changes, and between two rounds of the others'.
++pub const SHARE_EVERY: f64 = 0.3;
++/// How many times longer than a round takes the wait for the next one is.
++const REST: f64 = 4.0;
++
++/// The document in a room, and what waits for it.
++#[derive(Default)]
++pub(crate) struct Shared {
++    doc: Option<DocId>,
++    /// The room's edits not in the document yet, in order.
++    waiting: Vec<LiveEdit>,
++    shared_at: f64,
++    received_at: f64,
++    /// Seconds the last share and the last round of the others' edits took.
++    share_took: f64,
++    receive_took: f64,
++}
++
++/// `at` is due again: `every` seconds passed, or the clock was set back.
++fn due(now: f64, at: f64, took: f64) -> bool {
++    now < at || now - at >= SHARE_EVERY.max(took * REST)
++}
++
++impl PdfCraftApp {
++    /// Shares this person's changes and takes the others'. Call once a frame.
++    pub fn live_sync(&mut self, ctx: &egui::Context) {
++        self.live_pass(ctx, false);
++    }
++
++    /// Before document `id` is written: everything the room sent goes in, and everything of this
++    /// person's goes out.
++    pub(crate) fn live_flush(&mut self, ctx: &egui::Context, id: DocId) {
++        if self.live_edit.doc != Some(id) {
++            return;
++        }
++        // What was typed is in the document already ([`Self::commit_typing_in`]); a paragraph
++        // still open has nothing to lose, and would show the text as it was.
++        if self.live_edit.waiting.iter().any(|e| !matches!(e, LiveEdit::Mine(_))) {
++            for view in self.views.iter_mut().filter(|v| v.id == id) {
++                view.session.line_editor = None;
++            }
++        }
++        self.live_pass(ctx, true);
++    }
++
++    fn live_pass(&mut self, ctx: &egui::Context, all: bool) {
++        let now = ctx.input(|i| i.time);
++        let active = self.active.and_then(|i| self.views.get(i)).map(|v| v.id);
++        let joined = easi_collab::with(|live| {
++            if !live.is_live() {
++                return None;
++            }
++            live.tick(now);
++            let doc = live.session_doc().map(DocId).or_else(|| active.filter(|id| live.is_session_doc(id.0)))?;
++            let me = live.me()?.to_owned();
++            let since = live.members().iter().find(|m| m.connection_id == me).map_or(i64::MAX, |m| m.joined_at);
++            let before = |m: &&easi_collab::Member| m.connection_id != me && (m.joined_at, &m.connection_id) < (since, &me);
++            let first = band(&me, live.members().iter().filter(before).map(|m| m.connection_id.as_str()));
++            let others = live.members().iter().any(|m| m.connection_id != me);
++            Some((doc, first, others, live.take_edits()))
++        });
++        let Some((id, first, others, edits)) = joined else {
++            if let Some(id) = std::mem::take(&mut self.live_edit).doc {
++                self.session.live_stop(id);
++            }
++            return;
++        };
++        if self.live_edit.doc != Some(id) {
++            self.live_edit = Shared { doc: Some(id), ..Shared::default() };
++        }
++        self.live_edit.waiting.extend(edits.into_iter().map(|e| match e {
++            easi_collab::Edit::Theirs { payload, .. } => LiveEdit::Theirs(payload),
++            easi_collab::Edit::Mine { id, .. } => LiveEdit::Mine(id),
++            easi_collab::Edit::Dropped { id } => {
++                log::warn!("live editing: the room refused edit {id}; the others don't have it");
++                LiveEdit::Dropped(id)
++            }
++        }));
++        // Again after a reload, which opens the file afresh.
++        if !self.session.is_live(id) && !self.session.live_start(id, first) {
++            return;
++        }
++        self.session.live_others(id, others);
++
++        let theirs = self.live_edit.waiting.iter().any(|e| !matches!(e, LiveEdit::Mine(_)));
++        let state = &self.live_edit;
++        if theirs && (all || due(now, state.received_at, state.receive_took) && !self.live_hold(ctx, id)) {
++            self.live_receive(ctx, id);
++            self.live_edit.received_at = now;
++        } else {
++            // This person's own, numbered by the room, change nothing that shows.
++            let own = self.live_edit.waiting.iter().take_while(|e| matches!(e, LiveEdit::Mine(_))).count();
++            let own: Vec<LiveEdit> = self.live_edit.waiting.drain(..own).collect();
++            let started = Instant::now();
++            if !own.is_empty() {
++                if let Err(e) = self.session.live_receive(id, own, &mut submit) {
++                    log::warn!("live editing: {e}");
++                }
++                self.live_edit.shared_at = now;
++            } else if self.session.live_changed(id) && (all || due(now, self.live_edit.shared_at, self.live_edit.share_took)) {
++                self.session.live_share(id, &mut submit);
++                self.live_edit.shared_at = now;
++                self.live_edit.share_took = started.elapsed().as_secs_f64();
++            }
++        }
++        easi_collab::post();
++        if self.session.live_changed(id) || !self.live_edit.waiting.is_empty() {
++            let wait = SHARE_EVERY.max(self.live_edit.share_took.max(self.live_edit.receive_took) * REST);
++            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
++        }
++    }
++
++    /// Whether something open here points into document `id` as it is now.
++    fn live_hold(&self, ctx: &egui::Context, id: DocId) -> bool {
++        self.modal_open()
++            || ctx.input(|i| i.pointer.any_down())
++            || self.views.iter().enumerate().filter(|(_, v)| v.id == id).any(|(i, v)| {
++                let s = &v.session;
++                s.line_editor.is_some()
++                    || s.content.draft.is_some()
++                    || s.fill_text.is_some()
++                    || s.comments.composer.is_some()
++                    || self.has_unsaved_typing(i)
++            })
++    }
++
++    /// Puts every waiting edit into document `id` and shows it.
++    fn live_receive(&mut self, ctx: &egui::Context, id: DocId) {
++        let edits = std::mem::take(&mut self.live_edit.waiting);
++        let at = self.asking_tab(id);
++        let pages = self.session.live_pages(id);
++        // What the tab names by its place on a page, to see afterwards whether it still does.
++        let popups: Vec<Annotation> = match (at.and_then(|i| self.views.get(i)), self.session.get(id)) {
++            (Some(v), Some(d)) => {
++                let keys = v.session.comments.popup_keys();
++                d.info.annotations.iter().filter(|a| keys.contains(&(a.page, a.index))).cloned().collect()
++            }
++            _ => Vec::new(),
++        };
++        let image = at.and_then(|i| self.selected_image(i, id));
++        let place = at.and_then(|i| self.views.get(i)).zip(self.session.get(id)).map(|(v, d)| (v.current(), v.place_at_corner(&d.info)));
++        let started = Instant::now();
++        let changed = self.session.live_receive(id, edits, &mut submit).unwrap_or_else(|e| {
++            log::error!("live editing: someone else's change can't be shown: {e}");
++            false
++        });
++        self.live_edit.receive_took = started.elapsed().as_secs_f64();
++        if !changed {
++            return;
++        }
++        let now = self.session.live_pages(id);
++        // Any other tab of the document follows by itself (`sync_views`).
++        if let Some(doc) = self.session.get(id)
++            && let Some(view) = at.and_then(|i| self.views.get_mut(i))
++        {
++            view.document_changed(ctx, &doc.info);
++            view.session.comments.popups_after_edit(&popups, &doc.info.annotations);
++            view.session.picked_image = None;
++            crate::editing::keep_image_selection(view, doc, image);
++            if pages != now {
++                view.clear_page_selection(None);
++                // The page being read may have another place now; one that is gone leaves the
++                // reader where it was.
++                if let Some((reading, corner)) = place
++                    && let Some(to) = pages.get(reading).and_then(|p| now.iter().position(|q| q == p)).filter(|to| *to != reading)
++                {
++                    let dest = corner.map_or(DestView::Top, |[x, y]| DestView::Xyz { left: Some(x), top: Some(y), zoom: None });
++                    view.go_to_dest(to, dest, &doc.info);
++                }
++            }
++        }
++        ctx.request_repaint();
++    }
++}
++
++fn submit(payload: String) -> Option<u64> {
++    easi_collab::with(|live| live.submit(payload))
++}
++
++#[cfg(test)]
++#[path = "live_edit_tests.rs"]
++mod tests;
+diff --git a/crates/ui-egui/src/live_edit_tests.rs b/crates/ui-egui/src/live_edit_tests.rs
+new file mode 100644
+index 0000000..1832cff
+--- /dev/null
++++ b/crates/ui-egui/src/live_edit_tests.rs
+@@ -0,0 +1,217 @@
++//! The shared document in the app, with the other person an engine session of their own.
++
++use easi_collab::{Out, Request};
++use pdfcraft_engine::Edit;
++use serde_json::json;
++
++use super::*;
++
++const FILE: &[u8] = include_bytes!("../tests/data/form.pdf");
++
++/// Someone else with the file open.
++struct Other {
++    s: pdfcraft_engine::Session,
++    id: DocId,
++    seq: u64,
++}
++
++impl Other {
++    fn new() -> Self {
++        let mut s = pdfcraft_engine::Session::new();
++        let id = s.open("form.pdf", None, std::sync::Arc::new(FILE.to_vec()), None).unwrap();
++        assert!(s.live_start(id, band("you", ["me"].into_iter())));
++        s.live_others(id, true);
++        Self { s, id, seq: 0 }
++    }
++
++    /// They make `edit`, and the room sends it here.
++    fn edits(&mut self, edit: Edit) {
++        self.s.apply(self.id, edit).unwrap();
++        let mut sent = Vec::new();
++        self.s.live_share(self.id, &mut |payload| {
++            sent.push(payload);
++            Some(sent.len() as u64)
++        });
++        assert!(!sent.is_empty());
++        for payload in sent {
++            self.seq += 1;
++            let op = json!({ "seq": self.seq, "connectionId": "you", "payload": payload });
++            easi_collab::with(|live| live.apply("ops", &op));
++        }
++    }
++
++    /// They get what this app sent.
++    fn gets(&mut self, payloads: Vec<String>) {
++        let edits = payloads.into_iter().map(LiveEdit::Theirs).collect();
++        self.s.live_receive(self.id, edits, &mut |_| None).unwrap();
++    }
++
++    fn pages(&self) -> usize {
++        self.s.live_pages(self.id).len()
++    }
++}
++
++fn blank(at: usize) -> Edit {
++    Edit::InsertBlankPage { at, width: 300.0, height: 400.0 }
++}
++
++struct Me {
++    app: PdfCraftApp,
++    ctx: egui::Context,
++    id: DocId,
++    now: f64,
++}
++
++impl Me {
++    /// The app with the file open, in the room with [`Other`].
++    fn joined() -> Self {
++        let ctx = egui::Context::default();
++        let mut app = PdfCraftApp::for_unit_tests();
++        app.open_bytes(&ctx, "form.pdf", None, FILE.to_vec()).unwrap();
++        let id = app.views[0].id;
++        easi_collab::with(|live| {
++            live.take_outbox();
++            let members = json!([{ "connectionId": "me", "joinedAt": 1 }, { "connectionId": "you", "joinedAt": 2 }]);
++            live.apply("joined", &json!({ "connectionId": "me", "members": members, "seq": 0 }));
++        });
++        let mut me = Self { app, ctx, id, now: 1.0 };
++        assert!(me.frame().is_empty(), "joining shares nothing");
++        me
++    }
++
++    /// One frame, a second after the last: what it sent.
++    fn frame(&mut self) -> Vec<String> {
++        self.frame_with(1.0, Vec::new())
++    }
++
++    fn frame_with(&mut self, after: f64, events: Vec<egui::Event>) -> Vec<String> {
++        self.now += after;
++        let input = egui::RawInput { time: Some(self.now), events, ..Default::default() };
++        let app = &mut self.app;
++        self.ctx.clone().run_ui(input, |ui| app.live_sync(ui.ctx())).textures_delta.clear();
++        sent()
++    }
++
++    fn apply(&mut self, edit: Edit) {
++        self.app.session.apply(self.id, edit).unwrap();
++    }
++
++    fn pages(&self) -> usize {
++        self.app.session.live_pages(self.id).len()
++    }
++}
++
++fn sent() -> Vec<String> {
++    let out = easi_collab::with(|live| live.take_outbox());
++    out.into_iter()
++        .filter_map(|o| match o {
++            Out::Edits(Request::Submit { payload, .. }) => Some(payload),
++            _ => None,
++        })
++        .collect()
++}
++
++#[test]
++fn a_page_is_shared_theirs_arrives_and_undo_takes_back_only_mine() {
++    let (mut me, mut you) = (Me::joined(), Other::new());
++    let pages = me.pages();
++
++    me.apply(blank(0));
++    let mine = me.frame();
++    assert!(!mine.is_empty());
++    you.gets(mine);
++    assert_eq!(you.pages(), pages + 1);
++
++    // The room has not numbered this person's edit yet when theirs arrives.
++    you.edits(blank(1));
++    assert!(me.frame().is_empty(), "their edit isn't sent back");
++    assert_eq!(me.pages(), pages + 2);
++    assert_eq!(me.app.views[0].page_count(), pages + 2, "the tab shows it");
++
++    me.app.session.undo(me.id).unwrap();
++    assert_eq!(me.pages(), pages + 1, "undo keeps the others' page");
++    let undo = me.frame();
++    assert!(!undo.is_empty());
++    you.gets(undo);
++    assert_eq!(you.pages(), pages + 1);
++}
++
++#[test]
++fn changes_go_out_a_few_times_a_second() {
++    let mut me = Me::joined();
++    me.apply(blank(0));
++    assert!(!me.frame().is_empty());
++    me.apply(blank(0));
++    assert!(me.frame_with(SHARE_EVERY / 3.0, Vec::new()).is_empty(), "too soon");
++    assert!(!me.frame().is_empty());
++}
++
++#[test]
++fn theirs_wait_for_the_pointer_and_for_a_paragraph_being_typed() {
++    let (mut me, mut you) = (Me::joined(), Other::new());
++    let pages = me.pages();
++    let button = |pressed| egui::Event::PointerButton {
++        pos: egui::pos2(5.0, 5.0),
++        button: egui::PointerButton::Primary,
++        pressed,
++        modifiers: Default::default(),
++    };
++    you.edits(blank(0));
++    me.frame_with(1.0, vec![button(true)]);
++    assert_eq!(me.pages(), pages, "a drag points into the page as it is");
++    me.frame_with(1.0, vec![button(false)]);
++    assert_eq!(me.pages(), pages + 1);
++
++    me.app.views[0].session.fill_text = Some(crate::fill_sign::TypeBox {
++        page: 0,
++        at: [20.0, 20.0],
++        text: "Hel".into(),
++        size: crate::fill_sign::TEXT_SIZE,
++        color: [0.0; 3],
++        border: crate::fill_sign::TextBorder::NONE,
++        focus: false,
++    });
++    you.edits(blank(0));
++    me.frame();
++    assert_eq!(me.pages(), pages + 1, "typing");
++    me.app.views[0].session.fill_text = None;
++    me.frame();
++    assert_eq!(me.pages(), pages + 2);
++}
++
++#[test]
++fn a_save_holds_what_the_room_sent_even_if_it_waited() {
++    let (mut me, mut you) = (Me::joined(), Other::new());
++    let pages = me.pages();
++    me.apply(blank(0));
++    assert!(!me.frame().is_empty());
++    you.edits(blank(0));
++    // It arrives, and this person saves before the frame that would show it.
++    let ctx = me.ctx.clone();
++    me.app.live_flush(&ctx, me.id);
++    assert_eq!(me.pages(), pages + 2);
++    let bytes = me.app.session.save_bytes(me.id).unwrap();
++    let mut read = pdfcraft_engine::Session::new();
++    let saved = read.open("saved.pdf", None, bytes, None).unwrap();
++    assert_eq!(read.get(saved).unwrap().info.pages.len(), pages + 2);
++}
++
++#[test]
++fn the_reader_stays_on_their_page() {
++    let (mut me, mut you) = (Me::joined(), Other::new());
++    me.app.views[0].view.current = 0;
++    you.edits(blank(0));
++    me.frame();
++    let go = format!("{:?}", me.app.views[0].view.go_to);
++    assert!(go.contains("page: 1") || me.app.views[0].current() == 1, "the page read is page 2 now: {go}");
++}
++
++#[test]
++fn leaving_the_room_stops_sharing() {
++    let mut me = Me::joined();
++    assert!(me.app.session.is_live(me.id));
++    easi_collab::with(|live| *live = Default::default());
++    me.apply(blank(0));
++    assert!(me.frame().is_empty());
++    assert!(!me.app.session.is_live(me.id));
++}

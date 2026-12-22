@@ -29,6 +29,8 @@ replace = []
 [tests]
 commands = [
   "cargo test --quiet -p pdfcraft-ui-egui --lib",
+  # EASI live editing (EASW-647): edits between copies of a PDF.
+  "cargo test --quiet -p pdfcraft-engine --lib collab",
   # easi-editors' shared crate for live editing (shared/easi-collab).
   "cargo test --quiet -p easi-collab",
 ]
