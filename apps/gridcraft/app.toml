@@ -24,5 +24,7 @@ commands = [
   "cargo test --quiet -p gridcraft-ui-egui --lib",
   # easi-editors' shared crate for live editing (shared/easi-collab).
   "cargo test --quiet -p easi-collab",
+  # Live co-editing's workbook edits (patch 0008).
+  "cargo test --quiet -p gridcraft-model --lib collab",
 ]
 skip = []

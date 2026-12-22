@@ -75,6 +75,10 @@ const SAMPLES = {
       "0", "ENDSEC", "0", "EOF", "",
     ].join("\n"),
   },
+  gridcraft: {
+    name: "harness.csv",
+    text: ["Item,Qty,Price", "Panels,10,250", "Batteries,4,900", "Inverter,1,1800", ""].join("\n"),
+  },
 };
 
 const post = (message, transfer = []) => frame.contentWindow.postMessage(message, location.origin, transfer);
@@ -85,7 +89,9 @@ let relay = Promise.resolve();
 /** Where the opened sample stands in the room's edits (see the comment at the top). */
 async function startingPoint(joined) {
   if (joined.saved && joined.saved.versionId === SAMPLE_VERSION) return joined.saved.throughSeq;
-  if (!joined.saved && joined.members.length === 1) {
+  // No save, or an older version's: record the opened version at the latest, so later joiners can catch up
+  // (whoever joins, not only someone alone: two windows opened together each find the other there).
+  if (!joined.saved || joined.saved.versionId < SAMPLE_VERSION) {
     await hub.invoke("Saved", SAMPLE_VERSION, joined.seq).catch((e) => log(`saved: ${e}`));
   }
   return joined.seq;
