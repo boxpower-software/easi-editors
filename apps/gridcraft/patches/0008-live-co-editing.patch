@@ -12,10 +12,10 @@ index e57507f..99f8b86 100644
          self.app.close_path(ctx);
          // EASI Sheets: file names the host gave the active workbook (`gridcraft:name`).
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 52a0c64..61e8107 100644
+index 52a0c64..e842ca1 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
-@@ -379,6 +379,27 @@ impl DocState {
+@@ -379,6 +379,36 @@ impl DocState {
      pub fn is_dirty(&self) -> bool {
          !Arc::ptr_eq(&self.wb, &self.saved)
      }
@@ -23,18 +23,27 @@ index 52a0c64..61e8107 100644
 +    /// and redo step, so that Undo takes back only this person's own edits; then what the changed
 +    /// cells feed is worked out again. This person stays on the sheet they were on.
 +    pub fn apply_live(&mut self, patch: &gridcraft_model::collab::Patch, skip: &dyn Fn(&gridcraft_model::collab::Key) -> bool) {
-+        fn apply(wb: &mut Workbook, patch: &gridcraft_model::collab::Patch, skip: &dyn Fn(&gridcraft_model::collab::Key) -> bool) -> Vec<(usize, CellRef)> {
++        type Uids = std::collections::HashMap<String, gridcraft_model::SheetUid>;
++        fn apply(wb: &mut Workbook, patch: &gridcraft_model::collab::Patch, skip: &dyn Fn(&gridcraft_model::collab::Key) -> bool, uids: &mut Uids) -> Vec<(usize, CellRef)> {
 +            let on = wb.active().map(|s| s.uid.get());
-+            let changed = patch.apply(wb, skip);
++            let changed = patch.apply_with_uids(wb, skip, uids);
 +            match on.and_then(|uid| wb.sheets.iter().position(|s| s.uid.get() == uid)) {
 +                Some(i) => wb.set_active_sheet(i),
 +                None => wb.set_active_sheet(wb.active_sheet().min(wb.sheets.len().saturating_sub(1))),
 +            }
 +            changed
 +        }
-+        let changed = apply(Arc::make_mut(&mut self.wb), patch, skip);
++        // A sheet the edit adds is the same sheet (the same uid) in the workbook and in every undo
++        // step, so that undoing doesn't look like removing it and adding it again.
++        let mut uids = Uids::new();
++        let changed = apply(Arc::make_mut(&mut self.wb), patch, skip, &mut uids);
++        for name in &patch.added {
++            if let Some(sheet) = self.wb.sheets.iter().find(|s| &s.name == name) {
++                uids.insert(name.clone(), sheet.uid);
++            }
++        }
 +        for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-+            apply(Arc::make_mut(&mut step.wb), patch, skip);
++            apply(Arc::make_mut(&mut step.wb), patch, skip, &mut uids);
 +        }
 +        self.calc.rebuild(&self.wb);
 +        self.calc.cells_changed(Arc::make_mut(&mut self.wb), &changed);
@@ -43,7 +52,7 @@ index 52a0c64..61e8107 100644
      pub fn sheet_index(&self) -> usize {
          self.wb.active_sheet()
      }
-@@ -614,6 +635,15 @@ impl Session {
+@@ -614,6 +644,15 @@ impl Session {
      pub fn doc_mut(&mut self) -> Result<&mut DocState> {
          self.active_mut().ok_or(EngineError::NoDocument)
      }
@@ -71,10 +80,10 @@ index b3352fe..2e486c2 100644
  thiserror = { workspace = true }
 diff --git a/crates/model/src/collab.rs b/crates/model/src/collab.rs
 new file mode 100644
-index 0000000..319c60a
+index 0000000..f3ad397
 --- /dev/null
 +++ b/crates/model/src/collab.rs
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,672 @@
 +//! EASI live editing (EASW-647): a workbook edit as it travels between the people who have the
 +//! workbook open.
 +//!
@@ -101,7 +110,7 @@ index 0000000..319c60a
 +use serde_json::{Map, Value as Json};
 +
 +use crate::cell::Cell;
-+use crate::sheet::Sheet;
++use crate::sheet::{Sheet, SheetUid};
 +use crate::store::CellStore;
 +use crate::style::{Style, StyleId, StyleTable};
 +use crate::workbook::Workbook;
@@ -336,6 +345,14 @@ index 0000000..319c60a
 +    /// Makes the change to `wb`, except to what `skip` says. Returns the cells it changed, by
 +    /// sheet index (after the change) and address.
 +    pub fn apply(&self, wb: &mut Workbook, skip: &dyn Fn(&Key) -> bool) -> Vec<(usize, CellRef)> {
++        self.apply_with_uids(wb, skip, &mut HashMap::new())
++    }
++
++    /// [`Patch::apply`], giving a sheet it adds the [`SheetUid`] `uids` holds for its name, and
++    /// recording in `uids` the one it gives a sheet otherwise. Applying one patch to a workbook
++    /// and to its undo steps with the same `uids` adds the same sheet to each, so that comparing
++    /// them (by uid, [`Patch::diff`]) doesn't see it removed and added again.
++    pub fn apply_with_uids(&self, wb: &mut Workbook, skip: &dyn Fn(&Key) -> bool, uids: &mut HashMap<String, SheetUid>) -> Vec<(usize, CellRef)> {
 +        let index = |wb: &Workbook, name: &str| wb.sheets.iter().position(|s| s.name == name);
 +        let mut ids: HashMap<u32, StyleId> = HashMap::new();
 +        let mut local = |wb: &mut Workbook, id: StyleId| match self.styles.get(&id.0) {
@@ -361,7 +378,9 @@ index 0000000..319c60a
 +        }
 +        for name in &self.added {
 +            if !skip(&Key::Sheet(name.clone())) && index(wb, name).is_none() {
-+                wb.sheets.push(Arc::new(Sheet::new(name.clone())));
++                let mut sheet = Sheet::new(name.clone());
++                sheet.uid = *uids.entry(name.clone()).or_insert(sheet.uid);
++                wb.sheets.push(Arc::new(sheet));
 +            }
 +        }
 +
@@ -390,7 +409,10 @@ index 0000000..319c60a
 +                    continue;
 +                }
 +            };
-+            let lines = settings.iter().any(|s| s.name == "cols" || s.name == "rows");
++            // Only the row and column settings that came hold the sender's style numbers; this
++            // copy's own keep its numbers.
++            let cols = settings.iter().any(|s| s.name == "cols");
++            let rows = settings.iter().any(|s| s.name == "rows");
 +            let old = &wb.sheets[i];
 +            new.uid = old.uid;
 +            new.file_id = old.file_id;
@@ -402,11 +424,10 @@ index 0000000..319c60a
 +            new.zoom = old.zoom;
 +            new.view = old.view;
 +            new.preserved = old.preserved.clone();
-+            if lines {
-+                for info in new.cols.values_mut().chain(new.rows.values_mut()) {
-+                    if let Some(id) = info.style {
-+                        info.style = Some(local(wb, id));
-+                    }
++            let came = new.cols.values_mut().filter(|_| cols).chain(new.rows.values_mut().filter(|_| rows));
++            for info in came {
++                if let Some(id) = info.style {
++                    info.style = Some(local(wb, id));
 +                }
 +            }
 +            wb.sheets[i] = Arc::new(new);
@@ -688,6 +709,44 @@ index 0000000..319c60a
 +    }
 +
 +    #[test]
++    fn a_column_width_leaves_this_copys_row_styles_alone() {
++        let base = book();
++        let mut ours = base.clone();
++        // Our copy numbers its styles differently from theirs: our bold is a number they don't
++        // have, or have for something else.
++        let _ = ours.styles.intern(Style { num_fmt: crate::style::NumFmt::new("0.000"), ..Style::default() });
++        let bold = ours.styles.intern(Style { font: crate::style::Font { bold: true, ..Default::default() }, ..Style::default() });
++        Arc::make_mut(&mut ours.sheets[0]).rows.insert(4, crate::LineInfo { style: Some(bold), ..Default::default() });
++        let mut theirs = base.clone();
++        let italic = theirs.styles.intern(Style { font: crate::style::Font { italic: true, ..Default::default() }, ..Style::default() });
++        Arc::make_mut(&mut theirs.sheets[0]).cols.insert(2, crate::LineInfo { size: Some(150.0), custom: true, style: Some(italic), ..Default::default() });
++        for (payload, _) in Patch::diff(&base, &theirs).encode() {
++            Patch::decode(&payload).unwrap_or_default().apply(&mut ours, &|_| false);
++        }
++        let row = ours.sheets[0].rows.get(&4).and_then(|l| l.style).unwrap_or_default();
++        assert_eq!(row, bold, "the row keeps this copy's style number");
++        assert!(ours.styles.get(row).font.bold);
++        let col = ours.sheets[0].cols.get(&2).copied().unwrap_or_default();
++        assert_eq!(col.size, Some(150.0));
++        assert!(ours.styles.get(col.style.unwrap_or_default()).font.italic, "the column's style arrives by value");
++    }
++
++    #[test]
++    fn a_sheet_added_with_the_same_uids_is_the_same_sheet_in_each_copy() {
++        let base = book();
++        let mut theirs = base.clone();
++        theirs.sheets.push(Arc::new(Sheet::new("Notes")));
++        let patch = Patch::diff(&base, &theirs);
++        let (mut live, mut step) = (base.clone(), base.clone());
++        let mut uids = HashMap::new();
++        patch.apply_with_uids(&mut live, &|_| false, &mut uids);
++        patch.apply_with_uids(&mut step, &|_| false, &mut uids);
++        assert_eq!(live.sheets[1].uid.get(), step.sheets[1].uid.get());
++        let back = Patch::diff(&live, &step);
++        assert!(back.added.is_empty() && back.removed.is_empty(), "{back:?}");
++    }
++
++    #[test]
 +    fn a_defined_name_arrives() {
 +        let base = book();
 +        let (ours, theirs) = round_trip(&base, |wb| {
@@ -725,10 +784,10 @@ index 153b746..a4af27f 100644
  pub mod objects;
 diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
 new file mode 100644
-index 0000000..4d1b7a3
+index 0000000..b772d97
 --- /dev/null
 +++ b/crates/ui-egui/src/live_edit.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,179 @@
 +//! EASI live editing (EASW-647): the shared workbook and the room's edits.
 +//!
 +//! Once a frame, before the logic pass:
@@ -875,5 +934,36 @@ index 0000000..4d1b7a3
 +        let sent = submitted();
 +        assert_eq!(sent.len(), 1);
 +        assert!(sent[0].contains("\"cell\":null"), "the undo clears B1 for the others: {}", sent[0]);
++    }
++
++    #[test]
++    fn undoing_after_their_new_sheet_doesnt_send_that_sheet_again() {
++        let mut s = Session::new();
++        s.new_workbook();
++        easi_collab::with(|live| {
++            live.apply("joined", &json!({ "connectionId": "me", "members": [{ "connectionId": "me" }, { "connectionId": "you" }], "seq": 0 }))
++        });
++        sync(&mut s, 0.0);
++        s.execute("cell.set", json!({"cell": "A1", "input": "7"})).unwrap_or_default();
++        sync(&mut s, 0.1);
++        assert_eq!(submitted().len(), 1);
++
++        // Someone else adds a sheet.
++        let base = s.doc().map(|d| (*d.wb).clone()).unwrap_or_default();
++        let mut theirs = base.clone();
++        theirs.sheets.push(std::sync::Arc::new(gridcraft_engine::model::Sheet::new("Notes")));
++        let (payload, _) = gridcraft_engine::model::collab::Patch::diff(&base, &theirs).encode().remove(0);
++        easi_collab::with(|live| live.apply("ops", &json!({ "seq": 1, "connectionId": "you", "payload": payload })));
++        sync(&mut s, 0.2);
++        assert!(submitted().is_empty());
++
++        // Undoing this person's A1 keeps their sheet as it is.
++        s.execute("edit.undo", json!({})).unwrap_or_default();
++        sync(&mut s, 0.3);
++        let sent = submitted();
++        assert_eq!(sent.len(), 1);
++        let patch = gridcraft_engine::model::collab::Patch::decode(&sent[0]).unwrap_or_default();
++        assert!(patch.added.is_empty() && patch.removed.is_empty(), "the sheet isn't removed and added again: {}", sent[0]);
++        assert_eq!(patch.cells.len(), 1, "{}", sent[0]);
 +    }
 +}

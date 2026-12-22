@@ -12,20 +12,43 @@ index aab6640..81140e6 100644
          self.app.logic(ctx);
          self.app.close_path(ctx);
          if let Some(bridge) = &self.bridge {
+diff --git a/crates/engine/src/cmd/text.rs b/crates/engine/src/cmd/text.rs
+index bc79dcc..63ed9dc 100644
+--- a/crates/engine/src/cmd/text.rs
++++ b/crates/engine/src/cmd/text.rs
+@@ -136,10 +136,15 @@ pub fn specs() -> Vec<CommandSpec> {
+ 
+ /// The text body a text selection edits.
+ pub fn body_of<'a>(st: &'a DocState, t: &TextSel) -> Option<&'a TextBody> {
++    body_in(&st.doc, &st.selection, t)
++}
++
++/// The text body `t` edits in `doc`, with `sel` naming the slide or master it is on.
++pub fn body_in<'a>(doc: &'a Presentation, sel: &Selection, t: &TextSel) -> Option<&'a TextBody> {
+     if t.notes {
+-        return st.current_slide().map(|s| &s.notes);
++        return doc.slides.get(sel.slide).map(|s| &s.notes);
+     }
+-    let sh = st.shape(t.shape)?;
++    let sh = deckcraft_model::find_shape(crate::shapes_in(doc, sel), t.shape)?;
+     if let (Some((r, c)), ShapeKind::Table(tb)) = (t.cell, &sh.kind) {
+         return tb.cell(r, c).map(|x| &x.text);
+     }
 diff --git a/crates/engine/src/collab.rs b/crates/engine/src/collab.rs
 new file mode 100644
-index 0000000..4f13a01
+index 0000000..d691f2f
 --- /dev/null
 +++ b/crates/engine/src/collab.rs
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,1092 @@
 +//! EASI live editing (EASW-647): a presentation's changes as edits for the others in the room.
 +//!
 +//! An edit names what changed, each part whole and by id, so the same edit means the same thing
 +//! on every copy of the deck: a shape on a slide (with the slide's stacking order), a slide's own
 +//! settings (layout, background, notes, transition, animations, comments…), the slide order, a
 +//! master with its layouts, the deck's other settings, and new pictures and media (their bytes in
-+//! pieces, as a picture can be bigger than one edit may be). Per part, the edit numbered later by
-+//! the room wins.
++//! pieces, as a picture can be bigger than one edit may be). A part bigger than one edit on its own
++//! (a chart with its workbook, say) goes in pieces too, applied once all are in. Per part, the
++//! edit numbered later by the room wins.
 +//!
 +//! A slide someone removes is removed for everyone, whatever else is waiting for it: otherwise
 +//! the copies could part ways. New ids come from a band of their own per person
@@ -48,20 +71,34 @@ index 0000000..4f13a01
 +/// person's own, see [`band`]).
 +const NOT_DECK_SETTINGS: [&str; 4] = ["slides", "masters", "media", "nextId"];
 +
++/// Bands of new ids, each 2^16 wide, from 2^24 up.
++const BANDS: u32 = 32_512;
++
 +/// Where new ids start for someone in a room: one of 32,512 bands of 65,536 ids from 2^24 up,
 +/// picked by their connection, and below 2^31, the highest id a .pptx keeps for a shape.
++/// A band `(lo, hi)` gives out the ids after `lo` up to `hi` itself ([`Presentation::alloc_id`]
++/// counts up from `next_id` first); `lo` is the band before's last id.
 +pub fn band(connection: &str) -> (u32, u32) {
 +    let hash = connection.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-+    let slot = u32::try_from(hash % 32_512).unwrap_or_default();
-+    let lo = (1 << 24) + (slot << 16);
++    slot_band(u32::try_from(hash % u64::from(BANDS)).unwrap_or_default())
++}
++
++fn slot_band(slot: u32) -> (u32, u32) {
++    let lo = (1 << 24) + ((slot % BANDS) << 16);
 +    (lo, lo + (1 << 16))
 +}
 +
-+/// The highest id in use from `lo` up to (not including) `hi`, if any.
++/// Another band for someone whose own is full: far from it (the band right after it starts
++/// where its neighbour's ids do), and every band in turn, as 9,973 and [`BANDS`] share no factor.
++fn following((lo, _): (u32, u32)) -> (u32, u32) {
++    slot_band(((lo - (1 << 24)) >> 16) + 9_973)
++}
++
++/// The highest id in use after `lo` up to `hi` itself (the ids the band gives out), if any.
 +fn highest_in(p: &Presentation, lo: u32, hi: u32) -> Option<u32> {
 +    let mut m: Option<u32> = None;
 +    let mut see = |id: u32| {
-+        if (lo..hi).contains(&id) {
++        if id > lo && id <= hi {
 +            m = Some(m.map_or(id, |m| m.max(id)));
 +        }
 +    };
@@ -141,6 +178,17 @@ index 0000000..4f13a01
 +    pub data: String,
 +}
 +
++/// One piece of a part too big for an edit of its own (a chart with its workbook, say): its
++/// edit as JSON, from `at`, of `total` bytes. The pieces of one part share an `id`.
++#[derive(Clone, Debug, Default, Serialize, Deserialize)]
++pub struct Chunk {
++    pub id: u64,
++    pub total: usize,
++    pub at: usize,
++    /// Base64.
++    pub data: String,
++}
++
 +/// Changes to a presentation, by part. Applied in field order: media and masters before the
 +/// slides that use them, a new slide's settings before its shapes.
 +#[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -164,13 +212,22 @@ index 0000000..4f13a01
 +    pub order: Option<Vec<SlideId>>,
 +    #[serde(skip_serializing_if = "Vec::is_empty")]
 +    pub deck: Vec<(String, Option<Json>)>,
++    /// A piece of a part too big for one edit; the part is applied once its last piece arrives
++    /// ([`Patch::gather`]).
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub chunk: Option<Chunk>,
 +    /// Pictures and media whose last piece arrived ([`Patch::gather`]).
 +    #[serde(skip)]
 +    pub complete: Vec<MediaItem>,
 +}
 +
-+/// Pictures and media still arriving, by id: the file so far.
-+pub type Arriving = HashMap<MediaId, (MediaItem, Vec<u8>)>;
++/// What is still arriving in pieces, so far: pictures and media by id, and parts too big for one
++/// edit by [`Chunk::id`].
++#[derive(Default)]
++pub struct Arriving {
++    media: HashMap<MediaId, (MediaItem, Vec<u8>)>,
++    parts: HashMap<u64, Vec<u8>>,
++}
 +
 +/// The same updated slide (or new one) for every copy of the deck an edit is applied to: the
 +/// presentation and each undo and redo step share most slides, and keep sharing them.
@@ -230,6 +287,7 @@ index 0000000..4f13a01
 +            && self.stacks.is_empty()
 +            && self.order.is_none()
 +            && self.deck.is_empty()
++            && self.chunk.is_none()
 +    }
 +
 +    /// What changed from `old` to `new`. Unchanged slides and masters (the same allocation) cost
@@ -326,6 +384,15 @@ index 0000000..4f13a01
 +    /// Takes the pieces of pictures and media into `arriving`; the ones now whole are in
 +    /// [`Patch::complete`]. A piece that doesn't follow the one before starts that file over.
 +    pub fn gather(&mut self, arriving: &mut Arriving) {
++        if let Some(chunk) = self.chunk.take()
++            && let Some(whole) = arriving.chunk(chunk)
++        {
++            match serde_json::from_slice::<Patch>(&whole) {
++                Ok(part) => self.merge(part),
++                Err(e) => log::warn!("live editing: a part sent in pieces arrived damaged; left out: {e}"),
++            }
++        }
++        let arriving = &mut arriving.media;
 +        for piece in std::mem::take(&mut self.media) {
 +            let Ok(bytes) = craft_mime::base64::STANDARD.decode(&piece.data) else {
 +                log::warn!("live editing: media {} arrived damaged; left out", piece.id);
@@ -351,6 +418,19 @@ index 0000000..4f13a01
 +                self.complete.push(item);
 +            }
 +        }
++    }
++
++    /// Adds `other`'s changes after this edit's own.
++    fn merge(&mut self, other: Patch) {
++        self.media.extend(other.media);
++        self.masters.extend(other.masters);
++        self.master_order = other.master_order.or(self.master_order.take());
++        self.slides.extend(other.slides);
++        self.removed.extend(other.removed);
++        self.shapes.extend(other.shapes);
++        self.stacks.extend(other.stacks);
++        self.order = other.order.or(self.order.take());
++        self.deck.extend(other.deck);
 +    }
 +
 +    /// Applies the edit to `p`, leaving alone what `skip` names (this person's own edits not yet
@@ -493,8 +573,9 @@ index 0000000..4f13a01
 +        changed.then_some(out)
 +    }
 +
-+    /// The edit as payloads of at most [`MAX_EDIT_BYTES`] each (one part on its own can be
-+    /// more), in order, each with what it changes.
++    /// The edit as payloads of at most [`MAX_EDIT_BYTES`] each, in order, each with what it
++    /// changes. A part bigger than that on its own goes in [`Chunk`]s, each with what the part
++    /// changes.
 +    pub fn encode(&self) -> Vec<(String, HashSet<Key>)> {
 +        let mut parts = vec![Patch::default()];
 +        let mut size = 0;
@@ -525,11 +606,55 @@ index 0000000..4f13a01
 +        for d in &self.deck {
 +            room(&mut parts, &mut size, bytes(d)).deck.push(d.clone());
 +        }
-+        parts.into_iter().filter(|p| !p.is_empty()).filter_map(|p| Some((serde_json::to_string(&p).ok()?, p.keys()))).collect()
++        let mut out = Vec::new();
++        for p in parts.into_iter().filter(|p| !p.is_empty()) {
++            let Ok(json) = serde_json::to_string(&p) else { continue };
++            let keys = p.keys();
++            if json.len() <= MAX_EDIT_BYTES {
++                out.push((json, keys));
++                continue;
++            }
++            // Unique per part sent: two people sending the same part at once don't mix pieces.
++            let id = {
++                use std::hash::{BuildHasher, Hasher};
++                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
++                h.write(json.as_bytes());
++                h.finish()
++            };
++            for (i, piece) in json.as_bytes().chunks(MEDIA_PIECE).enumerate() {
++                let chunk = Chunk { id, total: json.len(), at: i * MEDIA_PIECE, data: craft_mime::base64::STANDARD.encode(piece) };
++                if let Ok(payload) = serde_json::to_string(&Patch { chunk: Some(chunk), ..Patch::default() }) {
++                    out.push((payload, keys.clone()));
++                }
++            }
++        }
++        out
 +    }
 +
 +    pub fn decode(payload: &str) -> Option<Patch> {
 +        serde_json::from_str(payload).ok()
++    }
++}
++
++impl Arriving {
++    /// Takes in a piece of a part too big for one edit: the part's edit as JSON once whole. A
++    /// piece that doesn't follow the one before starts the part over.
++    fn chunk(&mut self, chunk: Chunk) -> Option<Vec<u8>> {
++        let Ok(bytes) = craft_mime::base64::STANDARD.decode(&chunk.data) else {
++            log::warn!("live editing: a part sent in pieces arrived damaged; left out");
++            self.parts.remove(&chunk.id);
++            return None;
++        };
++        let so_far = self.parts.entry(chunk.id).or_default();
++        if chunk.at != so_far.len() {
++            so_far.clear();
++            if chunk.at != 0 {
++                self.parts.remove(&chunk.id);
++                return None;
++            }
++        }
++        so_far.extend_from_slice(&bytes);
++        if so_far.len() >= chunk.total { self.parts.remove(&chunk.id) } else { None }
 +    }
 +}
 +
@@ -577,6 +702,17 @@ index 0000000..4f13a01
 +    pub fn live_doc(&mut self, uid: u64) -> Option<&mut crate::DocState> {
 +        let st = self.docs.iter_mut().find(|d| d.uid == uid)?;
 +        (st.interaction.is_none() && st.composition.is_none() && st.compare.is_none()).then_some(st)
++    }
++}
++
++/// Keeps a selection's text caret and anchor inside the text it edits in `doc`; no text caret
++/// when that text is gone.
++fn keep_text(sel: &mut crate::Selection, doc: &Presentation) {
++    if let Some(mut t) = sel.text.take() {
++        if let Some(body) = crate::cmd::text::body_in(doc, sel, &t) {
++            clamp_text(&mut t, body);
++            sel.text = Some(t);
++        }
 +    }
 +}
 +
@@ -637,31 +773,37 @@ index 0000000..4f13a01
 +            if patch.apply(&mut doc, skip, &mut cache) {
 +                e.doc = Arc::new(doc);
 +                follow(&mut e.selection, was, &e.doc);
++                // Undo restores this selection: its caret must fit the text as the edit left it.
++                keep_text(&mut e.selection, &e.doc);
 +            }
 +        });
 +        crate::clamp_selection(self);
-+        if let Some(mut t) = self.selection.text.clone() {
-+            if let Some(body) = crate::cmd::text::body_of(self, &t) {
-+                clamp_text(&mut t, body);
-+                self.selection.text = Some(t);
-+            } else {
-+                self.selection.text = None;
-+            }
-+        }
++        keep_text(&mut self.selection, &self.doc);
 +        self.last_duplicate = None;
 +        self.revision += 1;
 +    }
 +
 +    /// New ids from this person's band (see [`band`]), in the presentation and in every undo and
 +    /// redo step, past any the deck already has there. An unchanged presentation stays
-+    /// unchanged; nothing happens while they already are.
-+    pub fn live_band(&mut self, band: (u32, u32)) {
-+        let inside = |p: &Presentation| (band.0..=band.1).contains(&p.next_id);
++    /// unchanged; nothing happens while they already are. Once the band is full, the band after
++    /// it: the one to keep using, returned.
++    pub fn live_band(&mut self, mut band: (u32, u32)) -> (u32, u32) {
++        // `next_id` below `hi`: the next id given out is `hi` at most, never the next band's.
++        let inside = |p: &Presentation, (lo, hi): (u32, u32)| (lo..hi).contains(&p.next_id);
 +        let steps = self.history.undo.iter().chain(self.history.redo.iter());
-+        if inside(&self.doc) && steps.clone().all(|e| inside(&e.doc)) {
-+            return;
++        if inside(&self.doc, band) && steps.clone().all(|e| inside(&e.doc, band)) {
++            return band;
 +        }
-+        let next = steps.map(|e| next_in_band(&e.doc, band)).fold(next_in_band(&self.doc, band), u32::max);
++        let mut next = 0;
++        for _ in 0..BANDS {
++            next = steps.clone().map(|e| next_in_band(&e.doc, band)).fold(next_in_band(&self.doc, band), u32::max);
++            if next < band.1 {
++                break;
++            }
++            log::warn!("live editing: ids {}..{} are all used; taking the next band", band.0, band.1);
++            band = following(band);
++        }
++        let inside = |p: &Presentation| inside(p, band);
 +        if !inside(&self.doc) {
 +            let clean = Arc::ptr_eq(&self.doc, &self.saved_doc);
 +            Arc::make_mut(&mut self.doc).next_id = next;
@@ -674,6 +816,7 @@ index 0000000..4f13a01
 +                Arc::make_mut(&mut e.doc).next_id = next;
 +            }
 +        });
++        band
 +    }
 +}
 +
@@ -698,7 +841,7 @@ index 0000000..4f13a01
 +    }
 +
 +    fn round_trip(old: &Presentation, new: &Presentation, onto: &mut Presentation) {
-+        let mut arriving = Arriving::new();
++        let mut arriving = Arriving::default();
 +        for (payload, _) in Patch::diff(old, new).encode() {
 +            let mut patch = Patch::decode(&payload).expect("a deck edit");
 +            patch.gather(&mut arriving);
@@ -850,6 +993,35 @@ index 0000000..4f13a01
 +    }
 +
 +    #[test]
++    fn a_chart_with_a_big_workbook_arrives_in_pieces() {
++        use deckcraft_model::ShapeKind;
++        use deckcraft_model::chart::{Chart, ChartPart};
++        let base = with_slide(&deck(), 300, vec![shape(301, "A")]);
++        let mut mine = base.clone();
++        let workbook: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
++        let mut chart = Chart::default();
++        chart.kept.parts.push(ChartPart { name: "/ppt/embeddings/Workbook1.xlsx".into(), content_type: "application/xlsx".into(), bytes: workbook, native_entry: None });
++        slide_mut(&mut mine, 300).shapes.push(Shape { kind: ShapeKind::Chart(Box::new(chart)), ..shape(302, "Chart") });
++        let parts = Patch::diff(&base, &mine).encode();
++        assert!(parts.len() > 2, "{} parts", parts.len());
++        assert!(parts.iter().all(|(p, _)| p.len() <= MAX_EDIT_BYTES), "every part fits");
++        let pieces: Vec<_> = parts.iter().filter(|(p, _)| p.contains("\"chunk\"")).collect();
++        assert!(pieces.len() > 2, "{} pieces", pieces.len());
++        assert!(pieces.iter().all(|(_, k)| k.contains(&Key::Shape(SlideId(300), ShapeId(302)))), "each piece names the chart");
++        let mut theirs = base.clone();
++        let mut arriving = Arriving::default();
++        for (payload, _) in &parts {
++            let whole = theirs.slide(SlideId(300)).is_some_and(|s| s.shapes.len() == 2);
++            assert!(!whole || !payload.contains("\"chunk\""), "the chart only once its last piece is in");
++            let mut patch = Patch::decode(payload).expect("a deck edit");
++            patch.gather(&mut arriving);
++            patch.apply(&mut theirs, &|_| false, &mut Cache::default());
++        }
++        assert_eq!(theirs.slides, mine.slides);
++        assert!(arriving.parts.is_empty());
++    }
++
++    #[test]
 +    fn deck_settings_arrive() {
 +        let base = deck();
 +        let mut mine = base.clone();
@@ -896,6 +1068,57 @@ index 0000000..4f13a01
 +    }
 +
 +    #[test]
++    fn a_band_gives_out_its_last_id_once_and_never_the_next_bands() {
++        let mut s = crate::Session::with_new();
++        let st = s.doc_mut().expect("a document");
++        let (lo, hi) = band("me");
++        assert_eq!(st.live_band((lo, hi)), (lo, hi));
++        assert_eq!(Arc::make_mut(&mut st.doc).alloc_id(), Some(lo + 1), "the first id after lo");
++        // All but the last id used.
++        Arc::make_mut(&mut st.doc).next_id = hi - 1;
++        st.live_band((lo, hi));
++        let last = Arc::make_mut(&mut st.doc).alloc_id().expect("an id");
++        assert_eq!(last, hi, "the band's last id");
++        let slide = Slide { id: SlideId(last), ..(*st.doc.slides[0]).clone() };
++        Arc::make_mut(&mut st.doc).slides.push(Arc::new(slide));
++        // Full now: neither `hi` again nor `hi + 1`, the band after's first id.
++        let other = st.live_band((lo, hi));
++        assert_ne!(other, (lo, hi));
++        assert_ne!(other.0, hi);
++        let id = Arc::make_mut(&mut st.doc).alloc_id().expect("an id");
++        assert!(id > other.0 && id <= other.1, "{id} in {other:?}");
++        assert_eq!(st.live_band(other), other, "and stays there");
++    }
++
++    #[test]
++    fn undo_steps_keep_their_text_caret_inside_text_someone_shortened() {
++        let mut s = crate::Session::with_new();
++        s.execute("insert.textBox", &serde_json::json!({})).expect("a text box");
++        s.execute("text.insert", &serde_json::json!({ "text": "Twenty characters!!!" })).expect("typing");
++        s.execute("text.insert", &serde_json::json!({ "text": "x" })).expect("typing");
++        let st = s.doc_mut().expect("a document");
++        let t = st.history.undo.last().and_then(|e| e.selection.text.clone()).expect("the step keeps the caret");
++        assert_eq!(t.caret, (0, 20));
++        // Someone else shortens the box to "Hi".
++        let base = (*st.doc).clone();
++        let mut theirs = base.clone();
++        let slide = theirs.slide_index(base.slides[st.selection.slide].id).expect("slide");
++        let sh = Arc::make_mut(&mut theirs.slides[slide]).shapes.iter_mut().find(|sh| sh.id == t.shape).expect("the box");
++        sh.text = Some(TextBody::from_text("Hi"));
++        st.apply_live(&Patch::diff(&base, &theirs), &|_| false);
++        for e in st.history.undo.iter().chain(st.history.redo.iter()) {
++            if let Some(t) = &e.selection.text {
++                assert!(t.caret.1 <= 2 && t.anchor.1 <= 2, "{t:?}");
++            }
++        }
++        s.execute("edit.undo", &serde_json::json!({})).expect("undo");
++        let st = s.doc().expect("a document");
++        let t = st.selection.text.clone().expect("the caret");
++        assert!(t.caret.1 <= 2, "{t:?}");
++        assert!(crate::cmd::text::body_of(st, &t).is_some_and(|b| b.text() == "Hi"));
++    }
++
++    #[test]
 +    fn every_copy_shares_one_updated_slide() {
 +        let base = with_slide(&deck(), 300, vec![shape(301, "A")]);
 +        let mut theirs = base.clone();
@@ -910,7 +1133,7 @@ index 0000000..4f13a01
 +    }
 +}
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 26b88eb..8fdc365 100644
+index 26b88eb..6d778e2 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
 @@ -8,6 +8,8 @@
@@ -922,6 +1145,39 @@ index 26b88eb..8fdc365 100644
  pub mod compare;
  pub mod connect;
  pub mod drawtable;
+@@ -283,14 +285,7 @@ impl DocState {
+     }
+     /// Shapes of the edited tree (current slide, or the master/layout in Slide Master view).
+     pub fn shapes(&self) -> &[Shape] {
+-        match self.selection.target {
+-            Target::Slides => self.current_slide().map(|s| s.shapes.as_slice()).unwrap_or(&[]),
+-            Target::Master { master } => self.doc.masters.get(master).map(|m| m.shapes.as_slice()).unwrap_or(&[]),
+-            Target::Handout | Target::NotesMaster => page_master(&self.doc, self.selection.target).map(|m| m.shapes.as_slice()).unwrap_or(&[]),
+-            Target::Layout { master, layout } => {
+-                self.doc.masters.get(master).and_then(|m| m.layouts.get(layout)).map(|l| l.shapes.as_slice()).unwrap_or(&[])
+-            }
+-        }
++        shapes_in(&self.doc, &self.selection)
+     }
+     pub fn shape(&self, id: ShapeId) -> Option<&Shape> {
+         deckcraft_model::find_shape(self.shapes(), id)
+@@ -317,6 +312,16 @@ pub fn master_page(doc: &Presentation, t: Target) -> Option<Presentation> {
+ }
+ 
+ /// Mutable access to the edited shape tree of a presentation.
++/// Shapes of the tree `sel` edits in `doc` (its slide, or the master/layout in Slide Master view).
++pub fn shapes_in<'a>(doc: &'a Presentation, sel: &Selection) -> &'a [Shape] {
++    match sel.target {
++        Target::Slides => doc.slides.get(sel.slide).map(|s| s.shapes.as_slice()).unwrap_or(&[]),
++        Target::Master { master } => doc.masters.get(master).map(|m| m.shapes.as_slice()).unwrap_or(&[]),
++        Target::Handout | Target::NotesMaster => page_master(doc, sel.target).map(|m| m.shapes.as_slice()).unwrap_or(&[]),
++        Target::Layout { master, layout } => doc.masters.get(master).and_then(|m| m.layouts.get(layout)).map(|l| l.shapes.as_slice()).unwrap_or(&[]),
++    }
++}
++
+ pub fn shapes_mut<'a>(doc: &'a mut Presentation, sel: &Selection) -> Option<&'a mut Vec<Shape>> {
+     match sel.target {
+         Target::Slides => doc.slides.get_mut(sel.slide).map(|s| &mut Arc::make_mut(s).shapes),
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
 index 5bb37bd..f90f9e1 100644
 --- a/crates/ui-egui/src/lib.rs
@@ -937,10 +1193,10 @@ index 5bb37bd..f90f9e1 100644
  pub mod opening;
 diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
 new file mode 100644
-index 0000000..96ecaec
+index 0000000..af3f0d3
 --- /dev/null
 +++ b/crates/ui-egui/src/live_edit.rs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,202 @@
 +//! EASI live editing (EASW-647): the shared presentation and the room's edits.
 +//!
 +//! Once a frame, before the logic pass:
@@ -1000,7 +1256,8 @@ index 0000000..96ecaec
 +            let Some(uid) = live.session_doc().or_else(|| active.filter(|uid| live.is_session_doc(*uid))) else { return false };
 +            let Some(st) = session.live_doc(uid) else { return false };
 +            let band = *shared.band.get_or_insert_with(|| collab::band(live.me().unwrap_or_default()));
-+            st.live_band(band);
++            let band = st.live_band(band);
++            shared.band = Some(band);
 +            if shared.shadow.as_ref().is_none_or(|(u, _)| *u != uid) {
 +                *shared = Shared { shadow: Some((uid, st.doc.clone())), band: Some(band), ..Shared::default() };
 +            }
@@ -1083,7 +1340,7 @@ index 0000000..96ecaec
 +        assert!(submitted().is_empty(), "joining shares nothing");
 +        let (lo, hi) = deckcraft_engine::collab::band("me");
 +        let next = s.active().map(|d| d.doc.next_id).unwrap_or_default();
-+        assert!((lo..=hi).contains(&next), "new ids from this person's band: {next}");
++        assert!((lo..hi).contains(&next), "new ids from this person's band: {next}");
 +        assert!(!s.active().is_some_and(|d| d.is_dirty()), "choosing the band changes nothing to save");
 +
 +        let before = slide_ids(&s);

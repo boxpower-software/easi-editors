@@ -30,6 +30,8 @@ commands = [
   "cargo test --quiet -p wordcraft-ui-egui --lib",
   # easi-editors' shared crate for live editing (shared/easi-collab).
   "cargo test --quiet -p easi-collab",
+  # Live co-editing (patch 0009): merging, the room, and random rooms of three people.
+  "cargo test --quiet -p wordcraft-engine --lib collab",
 ]
 # Fail on pristine upstream on a machine without ArtCraft's optional font packs.
 skip = ["rtl_template_titles_are_right_aligned", "interface_symbols_have_glyphs"]

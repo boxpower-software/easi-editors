@@ -13,10 +13,10 @@ index 915c863..23aa881 100644
  url = "2.5"
 diff --git a/crates/engine/src/collab.rs b/crates/engine/src/collab.rs
 new file mode 100644
-index 0000000..fdd29ca
+index 0000000..08c955e
 --- /dev/null
 +++ b/crates/engine/src/collab.rs
-@@ -0,0 +1,1372 @@
+@@ -0,0 +1,1481 @@
 +//! EASI live editing (EASW-647): a PDF's changes as edits for the others in the room.
 +//!
 +//! A PDF is a graph of numbered objects, and everyone in a room starts from the same file, so an
@@ -76,18 +76,28 @@ index 0000000..fdd29ca
 +const BAND: u32 = 1 << 13;
 +const BANDS: u32 = 352;
 +
++/// The band a connection would take with nobody else in the room.
++fn slot(connection: &str) -> u32 {
++    let hash = connection.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
++    u32::try_from(hash % u64::from(BANDS)).unwrap_or_default()
++}
++
 +/// Where this person's new objects are numbered from, picked by their connection to the room.
-+/// `before_me` are the connections already there when they joined: no two people in a room at
-+/// once get one band.
++/// `before_me` are the connections already there when they joined, in the order they joined:
++/// each of them took the first band free of those before it, from its own slot on, and so does
++/// this person, so no two people in a room at once get one band.
 +pub fn band<'a>(me: &str, before_me: impl IntoIterator<Item = &'a str>) -> u32 {
-+    let slot = |connection: &str| {
-+        let hash = connection.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-+        u32::try_from(hash % u64::from(BANDS)).unwrap_or_default()
++    let mut taken: HashSet<u32> = HashSet::new();
++    let mut take = |connection: &str| {
++        let from = slot(connection);
++        let free = (0..BANDS).map(|i| (from + i) % BANDS).find(|s| !taken.contains(s)).unwrap_or(from);
++        taken.insert(free);
++        free
 +    };
-+    let taken: HashSet<u32> = before_me.into_iter().map(slot).collect();
-+    let mine = slot(me);
-+    let free = (0..BANDS).map(|i| (mine + i) % BANDS).find(|s| !taken.contains(s)).unwrap_or(mine);
-+    BAND_FROM + free * BAND
++    before_me.into_iter().for_each(|c| {
++        take(c);
++    });
++    BAND_FROM + take(me) * BAND
 +}
 +
 +/// One change to a dictionary's entry, a list or a content stream inside an object.
@@ -132,11 +142,29 @@ index 0000000..fdd29ca
 +    Rewrite {
 +        new_id: bool,
 +    },
++    /// The object sent in pieces under this name won't be complete: one piece was refused.
++    Abandon(Vec<u8>),
 +}
 +
 +/// What one of the room's edits does to a document.
 +#[derive(Clone, Debug, Default, PartialEq)]
 +struct Patch(Vec<Item>);
++
++/// An edit as sent: what it does, and the name of the object it is a piece of.
++struct Sent {
++    id: u64,
++    patch: Patch,
++    group: Option<Vec<u8>>,
++}
++
++/// Objects arriving in pieces.
++#[derive(Default)]
++struct Arrivals {
++    /// By the name the sender gave them: the object's size, and its pieces by where they start.
++    groups: HashMap<Vec<u8>, (usize, BTreeMap<usize, Vec<u8>>)>,
++    /// Put together, or given up by the sender: pieces of these that still come are old.
++    closed: HashSet<Vec<u8>>,
++}
 +
 +/// An edit in the room's order, for [`Session::live_receive`].
 +#[derive(Clone, Debug, PartialEq)]
@@ -158,9 +186,9 @@ index 0000000..fdd29ca
 +    shown_generation: u64,
 +    unsent: Vec<Item>,
 +    /// Sent and not numbered yet, oldest first.
-+    pending: Vec<(u64, Patch)>,
-+    /// Objects arriving in pieces, by the name the sender gave them.
-+    arriving: HashMap<Vec<u8>, Vec<u8>>,
++    pending: Vec<Sent>,
++    /// Objects arriving in pieces.
++    arriving: Arrivals,
 +    /// Objects something stopped referring to during the session, or that may never have been
 +    /// linked. Linked (again), one is sent whole unless the document used it all along: a copy
 +    /// opened since, from a file saved without it, doesn't have it.
@@ -172,6 +200,9 @@ index 0000000..fdd29ca
 +    pieces: u32,
 +    /// Someone else is in the room.
 +    others: bool,
++    /// `base` holds edits the document doesn't show yet: the last time they came, it couldn't be
++    /// read with them. It is put together again with the next edits that come.
++    behind: bool,
 +}
 +
 +// ── reading objects ─────────────────────────────────────────────────────────────────────────
@@ -542,7 +573,14 @@ index 0000000..fdd29ca
 +    let What::Text { at, before, old, after, new } = what else { return None };
 +    let data = s.decoded_within(MAX_MERGED * 2).ok()?;
 +    let around = [before.as_slice(), old, after].concat();
-+    let start = nearest(&data, &around, at.saturating_sub(before.len())).map(|i| i + before.len()).or_else(|| {
++    let start = nearest(&data, &around, at.saturating_sub(before.len())).map(|i| i + before.len());
++    // Done already: a file saved before the room numbered the edit holds it, and someone who
++    // opens that file catches up through it again. The words alone may be elsewhere as well.
++    let done = || old != new && nearest(&data, &[before.as_slice(), new, after].concat(), at.saturating_sub(before.len())).is_some();
++    if start.is_none() && done() {
++        return None;
++    }
++    let start = start.or_else(|| {
 +        // Something beside it changed as well: the words alone, when they are there once.
 +        let mut found = (old.len() >= 16).then(|| data.windows(old.len()).enumerate().filter(|(_, w)| *w == old.as_slice()).map(|(i, _)| i))?;
 +        found.next().filter(|_| found.next().is_none())
@@ -688,6 +726,7 @@ index 0000000..fdd29ca
 +            match item {
 +                Item::Rewrite { new_id: true } => doc.require_full_save_with_new_id(),
 +                Item::Rewrite { new_id: false } => doc.require_full_save(),
++                Item::Abandon(_) => {}
 +                Item::Free(r) => {
 +                    unlinked.extend(with_parts(doc, &HashSet::from([r.num])));
 +                    if *current(doc, r.num) != Object::Null {
@@ -758,6 +797,7 @@ index 0000000..fdd29ca
 +            }
 +            Item::Free(r) => comment(&current(before, r.num)),
 +            Item::Trailer(_) | Item::Rewrite { .. } => false,
++            Item::Abandon(_) => true,
 +        })
 +    }
 +}
@@ -815,6 +855,7 @@ index 0000000..fdd29ca
 +        Item::Free(r) => at(b"F", r),
 +        Item::Trailer(s) => vec![name(b"T"), steps(s)],
 +        Item::Rewrite { new_id } => vec![name(b"R"), Object::Bool(*new_id)],
++        Item::Abandon(named) => vec![name(b"A"), Object::String(PdfString::literal(named.clone()))],
 +    })
 +}
 +
@@ -863,14 +904,15 @@ index 0000000..fdd29ca
 +}
 +
 +/// `items` as edits of at most [`MAX_EDIT_BYTES`], each with what it does. An object too big for
-+/// one goes in pieces named from `piece`; it is there once the last one is.
-+fn encode(items: Vec<Item>, piece: &mut impl FnMut() -> String) -> Vec<(String, Patch)> {
-+    let mut out: Vec<(String, Patch)> = Vec::new();
++/// one goes in pieces named from `piece`, each edit with that name; it is there once every piece
++/// is, and what it does goes with the last piece.
++fn encode(items: Vec<Item>, piece: &mut impl FnMut() -> String) -> Vec<(String, Patch, Option<Vec<u8>>)> {
++    let mut out: Vec<(String, Patch, Option<Vec<u8>>)> = Vec::new();
 +    let (mut text, mut patch) = (Vec::new(), Patch::default());
-+    let close = |text: &mut Vec<u8>, patch: &mut Patch, out: &mut Vec<(String, Patch)>| {
++    let close = |text: &mut Vec<u8>, patch: &mut Patch, out: &mut Vec<(String, Patch, Option<Vec<u8>>)>| {
 +        if !text.is_empty() {
 +            let body = String::from_utf8_lossy(&std::mem::take(text)).into_owned();
-+            out.push((format!("[{body}]"), std::mem::take(patch)));
++            out.push((format!("[{body}]"), std::mem::take(patch), None));
 +        }
 +    };
 +    for item in items {
@@ -884,7 +926,7 @@ index 0000000..fdd29ca
 +                let o =
 +                    Object::Array(vec![name(b"B"), Object::String(PdfString::literal(named.as_bytes())), int(total), int(i * PIECE), base64(part)]);
 +                let done = if i == last { whole.take().into_iter().collect() } else { Vec::new() };
-+                out.push((format!("[{}]", String::from_utf8_lossy(&bytes_of(&o))), Patch(done)));
++                out.push((format!("[{}]", String::from_utf8_lossy(&bytes_of(&o))), Patch(done), Some(named.clone().into_bytes())));
 +            }
 +            continue;
 +        }
@@ -898,27 +940,52 @@ index 0000000..fdd29ca
 +    out
 +}
 +
-+/// Reads someone's edit. Pieces wait in `arriving`; the last one brings the object.
-+fn decode(payload: &str, arriving: &mut HashMap<Vec<u8>, Vec<u8>>) -> Option<Patch> {
++/// Reads someone's edit. Pieces wait in `arriving`, in whatever order the room numbered them; the
++/// one that completes an object brings it.
++fn decode(payload: &str, arriving: &mut Arrivals) -> Option<Patch> {
 +    let whole = Lexer::new(payload.as_bytes(), 0).object().ok()?;
 +    let mut items = Vec::new();
 +    for entry in whole.as_array()? {
 +        let a = entry.as_array()?;
-+        if a.first()?.as_name()? != b"B" {
-+            items.push(item_of(a)?);
-+            continue;
++        match a.first()?.as_name()? {
++            b"B" => {}
++            // The sender gave up on an object: its pieces here will never make it.
++            b"A" => {
++                let named = a.get(1)?.as_string()?.bytes.clone();
++                arriving.groups.remove(&named);
++                arriving.closed.insert(named);
++                continue;
++            }
++            _ => {
++                items.push(item_of(a)?);
++                continue;
++            }
 +        }
 +        let named = a.get(1)?.as_string()?.bytes.clone();
 +        let (total, at) = (usize::try_from(a.get(2)?.as_int()?).ok()?, usize::try_from(a.get(3)?.as_int()?).ok()?);
-+        let held = arriving.entry(named.clone()).or_default();
-+        // The same piece twice (sent again after a dropped connection) changes nothing. One out
-+        // of place means the start was before this copy joined: the object can't be put together.
-+        if held.len() == at {
-+            held.extend(bytes_in(a.get(4))?);
++        let part = bytes_in(a.get(4))?;
++        // The same piece twice (sent again after a dropped connection) changes nothing. One whose
++        // start came before this copy joined can't be put together.
++        if arriving.closed.contains(&named) {
++            continue;
 +        }
-+        if held.len() == total
-+            && let Some(bytes) = arriving.remove(&named)
++        let (size, parts) = arriving.groups.entry(named.clone()).or_insert_with(|| (total, BTreeMap::new()));
++        if *size != total {
++            continue;
++        }
++        parts.insert(at, part);
++        let mut end = 0;
++        for (from, p) in parts.iter() {
++            if *from != end {
++                break;
++            }
++            end += p.len();
++        }
++        if end == total
++            && let Some((_, parts)) = arriving.groups.remove(&named)
 +        {
++            arriving.closed.insert(named);
++            let bytes: Vec<u8> = parts.into_values().flatten().collect();
 +            items.push(item_of(Lexer::new(&bytes, 0).object().ok()?.as_array()?)?);
 +        }
 +    }
@@ -1151,6 +1218,19 @@ index 0000000..fdd29ca
 +const NOT_WITH_OTHERS: &str = "someone else has this PDF open too; do this when you are the only one in it";
 +
 +impl Live {
++    /// Takes back what was sent of the object in pieces named `group`: what it does.
++    fn abandon(&mut self, group: &[u8]) -> Vec<Item> {
++        let mut items = Vec::new();
++        self.pending.retain_mut(|sent| {
++            let of = sent.group.as_deref() == Some(group);
++            if of {
++                items.append(&mut sent.patch.0);
++            }
++            !of
++        });
++        items
++    }
++
 +    /// Records how the document changed since it was last looked at.
 +    pub(crate) fn note(&mut self, cos: &mut Cos) {
 +        // A typed Password-field value never leaves this copy, as it is never saved.
@@ -1179,7 +1259,7 @@ index 0000000..fdd29ca
 +            self.unsent.push(Item::Trailer(vec![Step { path: vec![b"Info".to_vec()], what: What::Set(made) }]));
 +        }
 +        self.shown = saved.clone();
-+        if self.unsent.is_empty() && self.pending.is_empty() {
++        if self.unsent.is_empty() && self.pending.is_empty() && !self.behind {
 +            self.base = saved.clone();
 +        }
 +    }
@@ -1239,12 +1319,13 @@ index 0000000..fdd29ca
 +                shown_generation: doc.generation.wrapping_sub(1),
 +                unsent: Vec::new(),
 +                pending: Vec::new(),
-+                arriving: HashMap::new(),
++                arriving: Arrivals::default(),
 +                unlinked: HashSet::new(),
 +                add_from: first,
 +                first,
 +                pieces: 0,
 +                others: false,
++                behind: false,
 +            }));
 +        }
 +        true
@@ -1295,12 +1376,25 @@ index 0000000..fdd29ca
 +            *pieces = pieces.wrapping_add(1);
 +            format!("{first}-{pieces}")
 +        });
-+        for (payload, patch) in edits {
++        // An object one of whose pieces couldn't go is sent again whole, the next time, and the
++        // others drop the pieces they have.
++        let mut broken: Vec<Vec<u8>> = Vec::new();
++        for (payload, patch, group) in edits {
 +            match submit(payload) {
-+                Some(edit) => live.pending.push((edit, patch)),
++                Some(edit) => live.pending.push(Sent { id: edit, patch, group }),
 +                // Not in the room just now: it stays this person's, for the next time.
-+                None => live.unsent.extend(patch.0),
++                None => {
++                    live.unsent.extend(patch.0);
++                    if let Some(g) = group.filter(|g| !broken.contains(g)) {
++                        broken.push(g);
++                    }
++                }
 +            }
++        }
++        for g in broken {
++            let items = live.abandon(&g);
++            live.unsent.extend(items);
++            live.unsent.push(Item::Abandon(g));
 +        }
 +    }
 +
@@ -1330,27 +1424,44 @@ index 0000000..fdd29ca
 +                }
 +            }
 +            LiveEdit::Mine(id) => {
-+                if let Some(at) = live.pending.iter().position(|(i, _)| *i == id) {
-+                    let (_, patch) = live.pending.remove(at);
-+                    patch.apply(&mut live.base, &mut live.unlinked);
++                if let Some(at) = live.pending.iter().position(|s| s.id == id) {
++                    let Sent { patch, group, .. } = live.pending.remove(at);
++                    // A piece of an object: the others have it once every piece is numbered.
++                    match group.as_ref().and_then(|g| live.pending.iter_mut().find(|s| s.group.as_ref() == Some(g))) {
++                        Some(rest) => rest.patch.0.extend(patch.0),
++                        None => patch.apply(&mut live.base, &mut live.unlinked),
++                    }
 +                }
-+                if live.pending.is_empty() && live.unsent.is_empty() && theirs.is_empty() && !dropped {
++                if live.pending.is_empty() && live.unsent.is_empty() && theirs.is_empty() && !dropped && !live.behind {
 +                    live.base = live.shown.clone();
 +                }
 +            }
 +            LiveEdit::Dropped(id) => {
-+                let before = live.pending.len();
-+                live.pending.retain(|(i, _)| *i != id);
-+                dropped |= live.pending.len() != before;
++                if let Some(at) = live.pending.iter().position(|s| s.id == id) {
++                    let Sent { group, .. } = live.pending.remove(at);
++                    // A piece of an object: none of it is anyone's, and the others drop the
++                    // pieces they have.
++                    if let Some(g) = group {
++                        live.abandon(&g);
++                        live.unsent.push(Item::Abandon(g));
++                    }
++                    dropped = true;
++                }
 +            }
 +        }
 +    }
-+    if theirs.is_empty() && !dropped {
++    if theirs.is_empty() && !dropped && !live.behind {
 +        return Ok(false);
 +    }
++    // Others' edits are in `base` now: until the document shows them too, `shown` isn't `base`
++    // with this person's edits on top. Edits that couldn't be shown before are tried again.
++    let again = std::mem::replace(&mut live.behind, true);
 +    let Some(editor) = doc.editor.as_mut() else { return Ok(false) };
 +    let mut scratch = HashSet::new();
-+    let scope = if !dropped && theirs.iter().all(|p| p.only_comments(&editor.cos)) { Scope::Comments } else { Scope::Full };
++    for (_, step, _, _) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
++        theirs.iter().for_each(|p| p.apply(step, &mut scratch));
++    }
++    let scope = if !dropped && !again && theirs.iter().all(|p| p.only_comments(&editor.cos)) { Scope::Comments } else { Scope::Full };
 +    // Security changed here and not saved yet can't be told as an edit, so it isn't in the agreed
 +    // state: the others' edits go straight in, and it stays.
 +    let mut next = if editor.cos.encryption_changed() {
@@ -1359,7 +1470,7 @@ index 0000000..fdd29ca
 +        next
 +    } else {
 +        let mut next = live.base.clone();
-+        live.pending.iter().for_each(|(_, p)| p.apply(&mut next, &mut scratch));
++        live.pending.iter().for_each(|s| s.patch.apply(&mut next, &mut scratch));
 +        Patch(live.unsent.clone()).apply(&mut next, &mut scratch);
 +        next
 +    };
@@ -1367,9 +1478,6 @@ index 0000000..fdd29ca
 +    let typed = pdfcraft_forms::password_values(&editor.cos);
 +    if !typed.is_empty() {
 +        pdfcraft_forms::restore_password_values(&mut next, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
-+    }
-+    for (_, step, _, _) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
-+        theirs.iter().for_each(|p| p.apply(step, &mut scratch));
 +    }
 +    let previous = std::mem::replace(&mut editor.cos, next);
 +    if let Err(e) = Session::refresh_live(doc, scope) {
@@ -1380,6 +1488,7 @@ index 0000000..fdd29ca
 +        return Err(e);
 +    }
 +    live.shown = shown;
++    live.behind = false;
 +    // Not a change of this person's to save: a clean document stays clean.
 +    doc.generation += 1;
 +    Session::live_scripts_follow(doc, &previous);
@@ -1391,10 +1500,10 @@ index 0000000..fdd29ca
 +mod tests;
 diff --git a/crates/engine/src/collab_tests.rs b/crates/engine/src/collab_tests.rs
 new file mode 100644
-index 0000000..207d918
+index 0000000..3ac664d
 --- /dev/null
 +++ b/crates/engine/src/collab_tests.rs
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,890 @@
 +//! Live editing between copies of one PDF, with a room that numbers the edits as the hub does.
 +
 +use std::collections::VecDeque;
@@ -1736,6 +1845,18 @@ index 0000000..207d918
 +    assert_ne!(a, b);
 +    // The same name twice, as when someone reloads the page: a band of its own all the same.
 +    assert_ne!(band("a", ["a"]), a);
++    // Three people: the first two share a slot, so the second takes the next one, which is the
++    // third's own slot. The third must see the band the second took, not the second's slot.
++    let ids: Vec<String> = (0..20_000).map(|i| format!("conn-{i}")).collect();
++    let (x, y) = ids
++        .iter()
++        .enumerate()
++        .find_map(|(i, x)| ids[..i].iter().find(|w| slot(w) == slot(x)).map(|w| (w.as_str(), x.as_str())))
++        .expect("two connections in one slot");
++    let z = ids.iter().find(|z| slot(z) == (slot(x) + 1) % BANDS).expect("a connection in the next slot").as_str();
++    let (bx, by, bz) = (band(x, []), band(y, [x]), band(z, [x, y]));
++    assert_eq!(by, BAND_FROM + (slot(x) + 1) % BANDS * BAND, "the second probes to the next band");
++    assert!(bx != by && by != bz && bx != bz, "{x} {y} {z}: {bx} {by} {bz}");
 +    for i in 0..2_000 {
 +        let from = band(&format!("connection {i}"), []);
 +        assert!(from >= BAND_FROM && from + BAND <= 4_194_304);
@@ -1969,9 +2090,8 @@ index 0000000..207d918
 +    assert_eq!(room.texts(2), ["Page 1", "Page 2", "Page 3"]);
 +}
 +
-+#[test]
-+fn a_picture_too_big_for_one_edit_arrives_in_pieces() {
-+    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++/// `who` puts a picture too big for one edit on the first page; returns it and its data.
++fn big_picture(room: &mut Room, who: usize) -> (ObjRef, Vec<u8>) {
 +    // Noise, so it doesn't compress.
 +    let mut seed = 7_u32;
 +    let data: Vec<u8> = (0..700_000)
@@ -1980,7 +2100,7 @@ index 0000000..207d918
 +            (seed >> 24) as u8
 +        })
 +        .collect();
-+    let c = &mut room.copies[0];
++    let c = &mut room.copies[who];
 +    let mut dict = Dict::new();
 +    dict.set(b"Type".to_vec(), name(b"XObject"));
 +    dict.set(b"Subtype".to_vec(), name(b"Image"));
@@ -1989,6 +2109,26 @@ index 0000000..207d918
 +    let page = pdfcraft_model::pages(&editor.cos)[0].obj;
 +    editor.cos.update_dict(page, |d| d.set(b"Pic".to_vec(), Object::Ref(picture))).unwrap();
 +    c.s.doc_mut(c.id).unwrap().generation += 1;
++    (picture, data)
++}
++
++fn picture_in(room: &Room, who: usize, picture: ObjRef) -> Option<Vec<u8>> {
++    let c = &room.copies[who];
++    match &*c.s.get(c.id).unwrap().editor.as_ref().unwrap().cos.get(picture) {
++        Object::Stream(s) => Some(s.raw.to_vec()),
++        _ => None,
++    }
++}
++
++fn pieces_waiting(room: &Room, who: usize) -> usize {
++    let c = &room.copies[who];
++    c.s.get(c.id).unwrap().live_edit.as_ref().unwrap().arriving.groups.len()
++}
++
++#[test]
++fn a_picture_too_big_for_one_edit_arrives_in_pieces() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    let (picture, data) = big_picture(&mut room, 0);
 +    room.share(0);
 +    assert!(room.copies[0].out.len() > 5, "{} edits", room.copies[0].out.len());
 +    // B shares in the middle of it, and part of it comes twice.
@@ -2001,9 +2141,50 @@ index 0000000..207d918
 +    room.log.push(again);
 +    room.settle();
 +    room.assert_same("picture");
-+    let c = &room.copies[1];
-+    let Object::Stream(s) = &*c.s.get(c.id).unwrap().editor.as_ref().unwrap().cos.get(picture) else { panic!("the picture") };
-+    assert!(*s.raw == data[..], "byte for byte");
++    assert!(picture_in(&room, 1, picture).expect("the picture") == data, "byte for byte");
++    assert_eq!(pieces_waiting(&room, 1), 0);
++}
++
++#[test]
++fn pieces_numbered_out_of_order_still_make_the_picture() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    let (picture, data) = big_picture(&mut room, 0);
++    room.share(0);
++    // A middle piece was refused once and sent again: the room numbers it after the last one.
++    let middle = room.copies[0].out.remove(1).unwrap();
++    room.number(0, usize::MAX);
++    room.copies[0].out.push_back(middle);
++    room.number(0, 1);
++    room.receive(0, usize::MAX);
++    room.receive(1, usize::MAX);
++    room.settle();
++    room.assert_same("picture");
++    assert!(picture_in(&room, 1, picture).expect("the picture") == data, "byte for byte");
++    assert_eq!(pieces_waiting(&room, 1), 0);
++}
++
++#[test]
++fn a_refused_piece_takes_the_whole_picture_with_it_for_everyone() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    let (picture, _) = big_picture(&mut room, 0);
++    room.share(0);
++    let n = room.copies[0].out.len();
++    assert!(n > 3, "{n} edits");
++    // The room refuses a middle piece; the ones around it are numbered, the last one too.
++    let (refused, _) = room.copies[0].out.remove(1).unwrap();
++    room.number(0, usize::MAX);
++    let c = &mut room.copies[0];
++    c.s.live_receive(c.id, vec![LiveEdit::Dropped(refused)], &mut |_| None).unwrap();
++    room.settle();
++    room.assert_same("refused piece");
++    assert_eq!(picture_in(&room, 0, picture), None, "gone here too");
++    assert_eq!(pieces_waiting(&room, 1), 0, "the others drop what they had of it");
++    // Everything still goes on together.
++    room.apply(1, note(0, "after"));
++    room.apply(0, note(0, "and"));
++    room.settle();
++    room.assert_same("after");
++    assert_eq!(room.comments(0).len(), 2);
 +}
 +
 +#[test]
@@ -2058,6 +2239,40 @@ index 0000000..207d918
 +}
 +
 +#[test]
++fn edits_that_could_not_be_shown_come_in_with_the_next_ones() {
++    let mut room = Room::of(&Arc::new(fixture(1)), 2);
++    room.apply(1, note(0, "B"));
++    room.share(1);
++    room.number(1, 1);
++    // A's copy took B's edit into the agreed state, but couldn't show it (`refresh_live` failed).
++    let (_, _, payload) = room.log[0].clone();
++    let c = &mut room.copies[0];
++    c.seen = 1;
++    let live = c.s.doc_mut(c.id).unwrap().live_edit.as_mut().unwrap();
++    decode(&payload, &mut live.arriving).unwrap().apply(&mut live.base, &mut live.unlinked);
++    live.behind = true;
++    assert!(room.comments(0).is_empty());
++    // A's own edit, numbered, keeps B's in the agreed state, and the document shows both.
++    room.apply(0, note(0, "A"));
++    room.settle();
++    room.assert_same("shown later");
++    assert_eq!(room.comments(0).len(), 2);
++}
++
++#[test]
++fn a_text_edit_caught_up_twice_changes_nothing_more() {
++    let line = |w: &str| format!("BT /F1 12 Tf 72 700 Td ({w} the same long line) Tj ET\n");
++    let old = [line("one"), line("two"), line("one")].concat();
++    let new = [line("one"), line("two")].concat();
++    let Some(what) = text_step(old.as_bytes(), new.as_bytes()) else { panic!("a step") };
++    let s = Stream::flate(Dict::new(), old.as_bytes());
++    let once = put_text(&s, &what).expect("applies");
++    assert_eq!(once.decoded().unwrap(), new.as_bytes());
++    // From a file saved with it: the other identical line stays.
++    assert!(put_text(&once, &what).is_none());
++}
++
++#[test]
 +fn an_edit_that_cannot_be_read_changes_nothing() {
 +    let mut room = Room::of(&Arc::new(fixture(1)), 1);
 +    let c = &mut room.copies[0];
@@ -2066,7 +2281,7 @@ index 0000000..207d918
 +    }
 +    // One that would leave no document is refused, and the document stays.
 +    let root = Item::Trailer(vec![Step { path: vec![b"Root".to_vec()], what: What::Set(Object::Int(1)) }]);
-+    let (payload, _) = encode(vec![root], &mut String::new).remove(0);
++    let (payload, ..) = encode(vec![root], &mut String::new).remove(0);
 +    let _ = c.s.live_receive(c.id, vec![LiveEdit::Theirs(payload)], &mut |_| None);
 +    assert_eq!(room.texts(0), ["Page 1"]);
 +}
@@ -2494,10 +2709,10 @@ index 5e19c3d..ad7e62b 100644
      pub os_events: Option<Box<dyn Fn()>>,
 diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
 new file mode 100644
-index 0000000..e2a4af1
+index 0000000..09084bb
 --- /dev/null
 +++ b/crates/ui-egui/src/live_edit.rs
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,207 @@
 +//! EASI live editing (EASW-647): the shared PDF and the room's edits.
 +//!
 +//! Once a frame, before the logic pass:
@@ -2577,7 +2792,10 @@ index 0000000..e2a4af1
 +            let me = live.me()?.to_owned();
 +            let since = live.members().iter().find(|m| m.connection_id == me).map_or(i64::MAX, |m| m.joined_at);
 +            let before = |m: &&easi_collab::Member| m.connection_id != me && (m.joined_at, &m.connection_id) < (since, &me);
-+            let first = band(&me, live.members().iter().filter(before).map(|m| m.connection_id.as_str()));
++            // In the order they joined: each one's band depends on those before it.
++            let mut earlier: Vec<&easi_collab::Member> = live.members().iter().filter(before).collect();
++            earlier.sort_by(|a, b| (a.joined_at, &a.connection_id).cmp(&(b.joined_at, &b.connection_id)));
++            let first = band(&me, earlier.into_iter().map(|m| m.connection_id.as_str()));
 +            let others = live.members().iter().any(|m| m.connection_id != me);
 +            Some((doc, first, others, live.take_edits()))
 +        });

@@ -171,6 +171,7 @@ fn theirs(seq: u64, payload: &str) -> Edit {
 fn a_join_catches_up_from_where_the_opened_file_stands() {
     let mut live = joined_at(7, Some(4));
     assert_eq!(live.applied(), Some(4));
+    live.take_edits();
     assert_eq!(requests(&mut live), [Request::Since { after: 4 }, Request::Applied { seq: 4 }]);
     live.apply("since", &json!({ "resync": false, "head": 7, "ops": [op(5, "a", "e5"), op(6, "a", "e6")], "more": true }));
     assert_eq!(live.take_edits(), [theirs(5, "e5"), theirs(6, "e6")]);
@@ -183,7 +184,8 @@ fn a_join_catches_up_from_where_the_opened_file_stands() {
 #[test]
 fn without_a_starting_point_a_join_starts_at_the_rooms_latest() {
     let mut live = joined_at(9, None);
-    assert_eq!(live.applied(), Some(9));
+    assert_eq!((live.applied(), live.joined_range()), (Some(9), Some((9, 9))));
+    live.take_edits();
     assert_eq!(requests(&mut live), [Request::Applied { seq: 9 }], "nothing to catch up");
 }
 
@@ -196,6 +198,17 @@ fn the_others_edits_wait_for_the_ones_before_them() {
     assert_eq!(live.take_edits(), [theirs(1, "one"), theirs(2, "two")]);
     live.apply("ops", &op(2, "a", "two again"));
     assert!(live.take_edits().is_empty(), "an edit already applied is not applied twice");
+}
+
+#[test]
+fn an_edit_not_taken_yet_is_not_said_to_be_in_the_document() {
+    let mut live = joined_at(0, None);
+    live.take_edits();
+    requests(&mut live);
+    live.apply("ops", &op(1, "a", "one"));
+    assert_eq!(requests(&mut live), [], "the editor is busy: a save now doesn't hold it");
+    live.take_edits();
+    assert_eq!(requests(&mut live), [Request::Applied { seq: 1 }]);
 }
 
 #[test]
@@ -272,4 +285,13 @@ fn nothing_is_submitted_outside_a_session() {
     let mut live = Live::default();
     assert_eq!(live.submit("x".into()), None);
     assert!(requests(&mut live).is_empty());
+}
+
+#[test]
+fn joining_waits_a_frame_for_the_file_sent_before_it() {
+    let events = |names: &[&str]| names.iter().map(|n| (n.to_string(), json!(null))).collect::<Vec<_>>();
+    let mut held = Vec::new();
+    assert_eq!(due(&mut held, events(&["presence", "joined", "ops"])), events(&["presence"]));
+    assert_eq!(due(&mut held, events(&["memberJoined"])), events(&["joined", "ops", "memberJoined"]), "in order, one frame later");
+    assert_eq!(due(&mut held, events(&["ops"])), events(&["ops"]), "nothing else waits");
 }

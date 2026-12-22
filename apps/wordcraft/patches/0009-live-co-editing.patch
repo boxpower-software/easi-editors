@@ -1,0 +1,3595 @@
+diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
+index 6ff66c4..380902b 100644
+--- a/apps/wordcraft-web/src/web.rs
++++ b/apps/wordcraft-web/src/web.rs
+@@ -168,6 +168,7 @@ impl eframe::App for WebShell {
+         }
+         // EASI: what the editors hub sent through the host page (EASW-647).
+         easi_collab::pump();
++        wordcraft_ui_egui::live_edit::sync(&mut self.app, ctx);
+         self.app.logic(ctx);
+         // After the pass that opened the host's files, so a name follows its document.
+         if let Some(names) = &self.names {
+diff --git a/crates/engine/Cargo.toml b/crates/engine/Cargo.toml
+index a4f1193..e835a70 100644
+--- a/crates/engine/Cargo.toml
++++ b/crates/engine/Cargo.toml
+@@ -35,6 +35,9 @@ regex = { workspace = true }
+ regex-automata = { workspace = true }
+ image = { workspace = true }
+ zeroize = { workspace = true }
++# EASI: live editing (EASW-647) packs what it sends.
++base64 = { workspace = true }
++miniz_oxide = { workspace = true }
+ 
+ [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+ # The browser clock for `now_iso` (`SystemTime::now()` panics on wasm32-unknown-unknown).
+diff --git a/crates/engine/src/collab.rs b/crates/engine/src/collab.rs
+new file mode 100644
+index 0000000..d8f58e6
+--- /dev/null
++++ b/crates/engine/src/collab.rs
+@@ -0,0 +1,19 @@
++//! EASI live editing (EASW-647): people editing one document together.
++//!
++//! - [`room`]: what the room agrees the document is, and the messages that keep it so;
++//! - [`patch`]: one change, exactly, as it travels;
++//! - [`merge()`]: this person's changes and someone else's as one document, a character at a time;
++//! - [`crate::Session::live_rebase`]: that merge for an open document: its text, its caret and
++//!   every undo and redo step, so undo takes back only this person's own edits.
++
++mod diff;
++pub mod json;
++mod merge;
++pub mod patch;
++pub mod room;
++
++pub use merge::{Hints, Place, merge};
++pub use room::{Rebase, Room, SHARE_EVERY};
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/engine/src/collab/diff.rs b/crates/engine/src/collab/diff.rs
+new file mode 100644
+index 0000000..645d9ed
+--- /dev/null
++++ b/crates/engine/src/collab/diff.rs
+@@ -0,0 +1,333 @@
++//! What two sequences share, and how two people's changes to one sequence weave together.
++
++/// Matched indexes `(old, new)`, in order in both.
++pub(super) type Pairs = Vec<(usize, usize)>;
++
++/// The longest run of matches between `n` old and `m` new items (Myers' greedy algorithm over
++/// what is left once the common start and end are set aside). `None` when more than `cap` items
++/// differ: the caller treats the lot as replaced.
++pub(super) fn matches(n: usize, m: usize, cap: usize, mut eq: impl FnMut(usize, usize) -> bool) -> Option<Pairs> {
++    let short = n.min(m);
++    let mut head = 0;
++    while head < short && eq(head, head) {
++        head += 1;
++    }
++    let mut tail = 0;
++    while tail < short - head && eq(n - 1 - tail, m - 1 - tail) {
++        tail += 1;
++    }
++    let mut out: Pairs = (0..head).map(|i| (i, i)).collect();
++    let middle = myers(n - head - tail, m - head - tail, cap, |i, j| eq(head + i, head + j))?;
++    out.extend(middle.into_iter().map(|(i, j)| (head + i, head + j)));
++    out.extend((0..tail).rev().map(|k| (n - 1 - k, m - 1 - k)));
++    Some(out)
++}
++
++fn myers(n: usize, m: usize, cap: usize, mut eq: impl FnMut(usize, usize) -> bool) -> Option<Pairs> {
++    if n == 0 || m == 0 {
++        return Some(Vec::new());
++    }
++    let (ni, mi) = (n as isize, m as isize);
++    let max = n.saturating_add(m).min(cap) as isize;
++    // `v[k + max + 1]`: the furthest old index reached on diagonal `k`.
++    let at = |k: isize| (k + max + 1) as usize;
++    let mut v = vec![0isize; (2 * max + 3) as usize];
++    // The diagonals `-d..=d` as they were before each round, for the way back.
++    let mut trace: Vec<Vec<isize>> = Vec::new();
++    for d in 0..=max {
++        trace.push(v.get(at(-d - 1).min(at(-d))..=at(d + 1).min(v.len() - 1)).map(<[isize]>::to_vec).unwrap_or_default());
++        let mut k = -d;
++        while k <= d {
++            let mut x = if k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]) { v[at(k + 1)] } else { v[at(k - 1)] + 1 };
++            while x < ni && x - k < mi && x - k >= 0 && eq(x as usize, (x - k) as usize) {
++                x += 1;
++            }
++            v[at(k)] = x;
++            if x >= ni && x - k >= mi {
++                return Some(back(&trace, d, ni, mi));
++            }
++            k += 2;
++        }
++    }
++    None
++}
++
++fn back(trace: &[Vec<isize>], d: isize, n: isize, m: isize) -> Pairs {
++    let (mut x, mut y) = (n, m);
++    let mut out = Vec::new();
++    for d in (0..=d).rev() {
++        let Some(row) = trace.get(d as usize) else { break };
++        // `row[0]` is diagonal `-d - 1`.
++        let v = |k: isize| usize::try_from(k + d + 1).ok().and_then(|i| row.get(i)).copied().unwrap_or(-1);
++        let k = x - y;
++        let from = if k == -d || (k != d && v(k - 1) < v(k + 1)) { k + 1 } else { k - 1 };
++        let (px, py) = if d == 0 { (0, 0) } else { (v(from), v(from) - from) };
++        while x > px && y > py {
++            x -= 1;
++            y -= 1;
++            if let (Ok(i), Ok(j)) = (usize::try_from(x), usize::try_from(y)) {
++                out.push((i, j));
++            }
++        }
++        (x, y) = (px, py);
++    }
++    out.reverse();
++    out
++}
++
++/// Forgets matches of a few letters between two larger changes: a sentence written anew shares
++/// letters with the old one by chance, and what the other person changed in it must not land
++/// between them. `letter`: whether an old item is plain text.
++pub(super) fn drop_scraps(pairs: &mut Pairs, n: usize, m: usize, letter: impl Fn(usize) -> bool) {
++    const SCRAP: usize = 4;
++    // Runs of matches with nothing between their items, as ranges of `pairs`.
++    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
++    for (k, p) in pairs.iter().enumerate() {
++        match runs.last_mut() {
++            Some(r) if k > 0 && pairs.get(k - 1).is_some_and(|q| (q.0 + 1, q.1 + 1) == *p) => r.end = k + 1,
++            _ => runs.push(k..k + 1),
++        }
++    }
++    let gap = |before: Option<&(usize, usize)>, after: Option<&(usize, usize)>| {
++        let (i, j) = before.map_or((0, 0), |p| (p.0 + 1, p.1 + 1));
++        let (x, y) = after.copied().unwrap_or((n, m));
++        (x - i).max(y - j)
++    };
++    let mut gone = vec![false; pairs.len()];
++    for r in runs.iter().filter(|r| r.len() <= SCRAP) {
++        let before = gap(r.start.checked_sub(1).and_then(|k| pairs.get(k)), pairs.get(r.start));
++        let after = gap(r.end.checked_sub(1).and_then(|k| pairs.get(k)), pairs.get(r.end));
++        if r.len() < before.min(after) && pairs.get(r.clone()).is_some_and(|p| p.iter().all(|p| letter(p.0))) {
++            gone.get_mut(r.clone()).into_iter().flatten().for_each(|g| *g = true);
++        }
++    }
++    let mut k = 0;
++    pairs.retain(|_| {
++        k += 1;
++        !gone.get(k - 1).copied().unwrap_or(false)
++    });
++}
++
++/// Text put in next to the same letters (`two ` before `three`) could have gone in at several
++/// places, and a deletion likewise. Moves each such change to the best one: where the caret says
++/// it was made (`caret`: the new item it is before), else where `edge` finds the cleanest cut
++/// (higher is cleaner; `(new, i)` cuts before item `i` of the new or the old list).
++pub(super) fn slide(
++    pairs: &mut Pairs,
++    n: usize,
++    m: usize,
++    same: impl Fn(bool, usize, usize) -> bool,
++    caret: Option<usize>,
++    edge: impl Fn(bool, usize) -> usize,
++) {
++    for g in 0..=pairs.len() {
++        let (i, j) = g.checked_sub(1).and_then(|k| pairs.get(k)).map_or((0, 0), |p| (p.0 + 1, p.1 + 1));
++        let (x, y) = pairs.get(g).copied().unwrap_or((n, m));
++        // Only added, or only taken away: `new` says which, `s..e` is the change.
++        let (new, s, e) = match (x - i, y - j) {
++            (0, added) if added > 0 => (true, j, y),
++            (gone, 0) if gone > 0 => (false, i, x),
++            _ => continue,
++        };
++        let step = |k: usize| (k + 1 < pairs.len()).then(|| pairs.get(k).zip(pairs.get(k + 1))).flatten();
++        let joined = |k: usize| step(k).is_some_and(|(p, q)| (p.0 + 1, p.1 + 1) == *q);
++        let mut left = 0;
++        while left < g && (left == 0 || joined(g - left - 1)) && same(new, s - left - 1, e - left - 1) {
++            left += 1;
++        }
++        let mut right = 0;
++        while g + right < pairs.len() && (right == 0 || joined(g + right - 1)) && same(new, s + right, e + right) {
++            right += 1;
++        }
++        if left + right == 0 {
++            continue;
++        }
++        let here = |k: usize| s - left + k;
++        // Where the caret would be: after what was added, or where something was taken away.
++        let caret_at = |k: usize| if new { here(k) + (e - s) } else { j - left + k };
++        let best = (0..=left + right)
++            .find(|k| caret == Some(caret_at(*k)))
++            .or_else(|| (0..=left + right).max_by_key(|k| edge(new, here(*k)) + edge(new, here(*k) + (e - s))))
++            .unwrap_or(left);
++        // The matches the change moves over sit on its other side now.
++        for k in 0..left + right {
++            let Some(p) = pairs.get_mut(g - left + k) else { continue };
++            let shift = if k < best { 0 } else { e - s };
++            *p = if new { (i - left + k, here(k) + shift) } else { (here(k) + shift, j - left + k) };
++        }
++    }
++}
++
++/// Pairs up two lists of rows or cells: equal ones first, then, between those, the pairing
++/// `score` likes best (higher is closer; every pair scores at least 1, so as many as possible pair
++/// up).
++pub(super) fn align(n: usize, m: usize, eq: impl FnMut(usize, usize) -> bool, score: impl Fn(usize, usize) -> usize) -> Pairs {
++    /// Largest gap (old × new) paired by score; a larger one pairs in order.
++    const SCORED: usize = 4_096;
++    let same = matches(n, m, 1_000, eq).unwrap_or_default();
++    let mut out = Vec::new();
++    let (mut i, mut j) = (0, 0);
++    for (a, b) in same.into_iter().chain(std::iter::once((n, m))) {
++        let (gn, gm) = (a - i, b - j);
++        if gn * gm > SCORED || gn == gm {
++            out.extend((0..gn.min(gm)).map(|k| (i + k, j + k)));
++        } else if gn * gm > 0 {
++            out.extend(best_pairs(gn, gm, |x, y| score(i + x, j + y)).into_iter().map(|(x, y)| (i + x, j + y)));
++        }
++        if a < n && b < m {
++            out.push((a, b));
++        }
++        (i, j) = (a + 1, b + 1);
++    }
++    out
++}
++
++fn best_pairs(n: usize, m: usize, score: impl Fn(usize, usize) -> usize) -> Pairs {
++    let w = m + 1;
++    // `best[i * w + j]`: the best total from old `i..` and new `j..`.
++    let mut best = vec![0usize; (n + 1) * w];
++    for i in (0..n).rev() {
++        for j in (0..m).rev() {
++            best[i * w + j] = (score(i, j).max(1) + best[(i + 1) * w + j + 1]).max(best[(i + 1) * w + j]).max(best[i * w + j + 1]);
++        }
++    }
++    let (mut i, mut j, mut out) = (0, 0, Vec::new());
++    while i < n && j < m {
++        let here = best[i * w + j];
++        if here == score(i, j).max(1) + best[(i + 1) * w + j + 1] {
++            out.push((i, j));
++            i += 1;
++            j += 1;
++        } else if here == best[(i + 1) * w + j] {
++            i += 1;
++        } else {
++            j += 1;
++        }
++    }
++    out
++}
++
++/// One item of two people's changes to one list, woven together.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Slot {
++    /// In all three: its index in the common ancestor, in ours and in theirs.
++    Kept(usize, usize, usize),
++    /// Added by us.
++    Ours(usize),
++    /// Added by them.
++    Theirs(usize),
++}
++
++/// Weaves both sides' additions into what both kept. At one spot theirs come first: they are in
++/// the room already, ours go in after them. Except at `ours_first` (before that ancestor item),
++/// where ours go on with what this person was typing.
++pub(super) fn weave(a: usize, ours: &Pairs, o: usize, theirs: &Pairs, t: usize, ours_first: Option<usize>) -> Vec<Slot> {
++    let mut out = Vec::with_capacity(o.max(t));
++    let (mut oi, mut ti) = (ours.iter().copied().peekable(), theirs.iter().copied().peekable());
++    let (mut no, mut nt) = (0, 0);
++    for i in 0..=a {
++        // What was added right after ancestor item `i - 1` (what each side matched last).
++        let after = |last: &mut usize, next: Option<(usize, usize)>, len: usize, had: bool| {
++            let end = next.map_or(len, |(_, x)| x);
++            let run = if had { *last..end } else { *last..*last };
++            *last = run.end;
++            run
++        };
++        let had_t = i == 0 || theirs.binary_search_by_key(&(i - 1), |p| p.0).is_ok();
++        let had_o = i == 0 || ours.binary_search_by_key(&(i - 1), |p| p.0).is_ok();
++        let new_t = after(&mut nt, ti.peek().copied(), t, had_t).map(Slot::Theirs);
++        let new_o = after(&mut no, oi.peek().copied(), o, had_o).map(Slot::Ours);
++        if ours_first == Some(i) {
++            out.extend(new_o.chain(new_t));
++        } else {
++            out.extend(new_t.chain(new_o));
++        }
++        let mo = oi.next_if(|p| p.0 == i).map(|p| p.1);
++        let mt = ti.next_if(|p| p.0 == i).map(|p| p.1);
++        if let Some(x) = mo {
++            no = x + 1;
++        }
++        if let Some(x) = mt {
++            nt = x + 1;
++        }
++        if let (Some(x), Some(y)) = (mo, mt) {
++            out.push(Slot::Kept(i, x, y));
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn pairs(a: &[char], b: &[char], caret: Option<usize>) -> Pairs {
++        let mut out = matches(a.len(), b.len(), 1_000, |i, j| a[i] == b[j]).unwrap();
++        drop_scraps(&mut out, a.len(), b.len(), |_| true);
++        let of = |new| if new { b } else { a };
++        let cut = |new, i: usize| usize::from(i == 0 || of(new).get(i - 1).is_none_or(|c| *c == ' '));
++        slide(&mut out, a.len(), b.len(), |new, x, y| of(new)[x] == of(new)[y], caret, cut);
++        assert!(out.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "{out:?}");
++        assert!(out.iter().all(|(i, j)| a[*i] == b[*j]), "{out:?}");
++        out
++    }
++
++    fn run_at(a: &str, o: &str, t: &str, carets: [Option<usize>; 2]) -> String {
++        let [a, o, t] = [a, o, t].map(|s| s.chars().collect::<Vec<_>>());
++        weave(a.len(), &pairs(&a, &o, carets[0]), o.len(), &pairs(&a, &t, carets[1]), t.len(), None)
++            .into_iter()
++            .map(|s| match s {
++                Slot::Kept(i, ..) => a[i],
++                Slot::Ours(i) => o[i],
++                Slot::Theirs(i) => t[i],
++            })
++            .collect()
++    }
++
++    fn run(a: &str, o: &str, t: &str) -> String {
++        run_at(a, o, t, [None, None])
++    }
++
++    #[test]
++    fn a_change_goes_where_the_caret_says() {
++        // `<2>` typed before `<1>`, and theirs right between: the letters alone fit `2><` too.
++        assert_eq!(run_at("<1>", "<2><1>", "x<1>", [Some(3), Some(1)]), "x<2><1>");
++        assert_eq!(run_at("aaa", "aaaa", "aXaa", [Some(4), None]), "aXaaa");
++        assert_eq!(run_at("aaa", "aa", "aaaX", [Some(0), None]), "aaX");
++    }
++
++    #[test]
++    fn a_sentence_written_anew_is_not_mixed_with_the_old_one() {
++        assert_eq!(run("the panels arrive on monday", "delivery is in early march", "the panels arrive on monday."), "delivery is in early march.");
++    }
++
++    #[test]
++    fn both_peoples_typing_and_deleting_combine() {
++        assert_eq!(run("the end", "the very end", "the end!"), "the very end!");
++        assert_eq!(run("", "me", "you"), "youme");
++        assert_eq!(run("one two three", "one three", "one two four three"), "one four three");
++        assert_eq!(run("abc", "", "abc"), "");
++        assert_eq!(run("abc", "abc", ""), "");
++        assert_eq!(run("abc", "xabc", "abcy"), "xabcy");
++    }
++
++    #[test]
++    fn an_unchanged_side_leaves_the_other_as_it_is() {
++        for (a, b) in [("kitten", "sitting"), ("aaaa", "aabaa"), ("", "x"), ("xyz", ""), ("abcabba", "cbabac")] {
++            assert_eq!(run(a, a, b), b);
++            assert_eq!(run(a, b, a), b);
++        }
++    }
++
++    #[test]
++    fn too_many_differences_give_up() {
++        assert!(matches(50, 50, 20, |_, _| false).is_none());
++        assert_eq!(matches(50, 50, 20, |i, j| i == j).unwrap().len(), 50);
++    }
++
++    #[test]
++    fn rows_pair_with_the_closest() {
++        // One old row, two new ones: it pairs with the second, which it resembles.
++        assert_eq!(align(1, 2, |_, _| false, |_, j| if j == 1 { 5 } else { 1 }), vec![(0, 1)]);
++    }
++}
+diff --git a/crates/engine/src/collab/json.rs b/crates/engine/src/collab/json.rs
+new file mode 100644
+index 0000000..b678447
+--- /dev/null
++++ b/crates/engine/src/collab/json.rs
+@@ -0,0 +1,183 @@
++//! Changes to values that aren't text or blocks (settings, styles, properties…), over their JSON:
++//! what changed between two, putting that on another copy, and merging two people's changes.
++
++use serde::de::DeserializeOwned;
++use serde::{Deserialize, Serialize};
++use serde_json::{Map, Value};
++
++/// A change to one JSON value.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub enum Change {
++    /// The new value whole.
++    #[serde(rename = "=")]
++    Set(Value),
++    /// An object's changed members, and the ones gone.
++    #[serde(rename = "m")]
++    Members(Map<String, Value>, Vec<String>),
++    /// A list with the same number of items, some of them changed.
++    #[serde(rename = "i")]
++    Items(Vec<(usize, Change)>),
++    /// Part of a list replaced: where, how many went, what came.
++    #[serde(rename = "s")]
++    Splice(usize, usize, Vec<Value>),
++}
++
++/// What turns `old` into `new`; `None` when nothing does.
++pub fn diff(old: &Value, new: &Value) -> Option<Change> {
++    if old == new {
++        return None;
++    }
++    Some(match (old, new) {
++        (Value::Object(a), Value::Object(b)) => {
++            let set = b
++                .iter()
++                .filter_map(|(k, v)| match a.get(k) {
++                    Some(was) => diff(was, v).map(|c| (k.clone(), encode(&c))),
++                    None => Some((k.clone(), encode(&Change::Set(v.clone())))),
++                })
++                .collect();
++            Change::Members(set, a.keys().filter(|k| !b.contains_key(*k)).cloned().collect())
++        }
++        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
++            Change::Items(a.iter().zip(b).enumerate().filter_map(|(i, (x, y))| diff(x, y).map(|c| (i, c))).collect())
++        }
++        (Value::Array(a), Value::Array(b)) => {
++            let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
++            let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
++            Change::Splice(head, a.len() - head - tail, b[head..b.len() - tail].to_vec())
++        }
++        _ => Change::Set(new.clone()),
++    })
++}
++
++fn encode(c: &Change) -> Value {
++    serde_json::to_value(c).unwrap_or(Value::Null)
++}
++
++/// Puts `change` on `value`; `None` when it doesn't fit.
++pub fn apply(value: &mut Value, change: &Change) -> Option<()> {
++    match change {
++        Change::Set(v) => *value = v.clone(),
++        Change::Members(set, gone) => {
++            let map = value.as_object_mut()?;
++            for k in gone {
++                map.remove(k);
++            }
++            for (k, c) in set {
++                let c: Change = serde_json::from_value(c.clone()).ok()?;
++                apply(map.entry(k.clone()).or_insert(Value::Null), &c)?;
++            }
++        }
++        Change::Items(items) => {
++            let list = value.as_array_mut()?;
++            for (i, c) in items {
++                apply(list.get_mut(*i)?, c)?;
++            }
++        }
++        Change::Splice(at, del, new) => {
++            let list = value.as_array_mut()?;
++            let end = at.checked_add(*del).filter(|e| *e <= list.len())?;
++            list.splice(*at..end, new.iter().cloned());
++        }
++    }
++    Some(())
++}
++
++/// The members a list's items are told apart by: a style's `id`, a source's `tag`…
++fn key(v: &Value) -> Option<String> {
++    let m = v.as_object()?;
++    ["id", "tag", "name"].iter().find_map(|k| m.get(*k)).filter(|v| v.is_string() || v.is_number()).map(Value::to_string)
++}
++
++fn keyed(list: &[Value]) -> Option<Vec<String>> {
++    let keys: Vec<String> = list.iter().map(key).collect::<Option<_>>()?;
++    let unique: std::collections::HashSet<&String> = keys.iter().collect();
++    (unique.len() == keys.len()).then_some(keys)
++}
++
++/// `ours` and `theirs`, both made from `a`, as one: a member or keyed item only one side changed
++/// is as that side has it; one both changed differently is ours.
++pub fn merge(a: &Value, ours: &Value, theirs: &Value) -> Value {
++    if ours == a || ours == theirs {
++        return theirs.clone();
++    }
++    if theirs == a {
++        return ours.clone();
++    }
++    match (a, ours, theirs) {
++        (Value::Object(a), Value::Object(o), Value::Object(t)) => {
++            let mut out = Map::new();
++            for k in t.keys().chain(o.keys().filter(|k| !t.contains_key(*k))) {
++                if let Some(v) = merge_member(a.get(k), o.get(k), t.get(k)) {
++                    out.insert(k.clone(), v);
++                }
++            }
++            Value::Object(out)
++        }
++        (Value::Array(a), Value::Array(o), Value::Array(t)) => match (keyed(a), keyed(o), keyed(t)) {
++            (Some(ka), Some(ko), Some(kt)) => {
++                let find = |keys: &[String], list: &[Value], k: &String| keys.iter().position(|x| x == k).and_then(|i| list.get(i)).cloned();
++                let order = kt.iter().chain(ko.iter().filter(|k| !kt.contains(k)));
++                Value::Array(
++                    order.filter_map(|k| merge_member(find(&ka, a, k).as_ref(), find(&ko, o, k).as_ref(), find(&kt, t, k).as_ref())).collect(),
++                )
++            }
++            _ if a.len() == o.len() && a.len() == t.len() => Value::Array(a.iter().zip(o).zip(t).map(|((a, o), t)| merge(a, o, t)).collect()),
++            _ => ours.clone(),
++        },
++        _ => ours.clone(),
++    }
++}
++
++fn merge_member(a: Option<&Value>, o: Option<&Value>, t: Option<&Value>) -> Option<Value> {
++    match (a, o, t) {
++        (Some(a), Some(o), Some(t)) => Some(merge(a, o, t)),
++        // Gone on one side, and left as it was on the other.
++        (Some(a), Some(x), None) | (Some(a), None, Some(x)) => (x != a).then(|| x.clone()),
++        (None, Some(o), Some(t)) => Some(merge(&Value::Null, o, t)),
++        (None, Some(x), None) | (None, None, Some(x)) => Some(x.clone()),
++        (_, None, None) => None,
++    }
++}
++
++/// [`merge`] for any value; whole values are compared first, so nothing is written out as JSON
++/// unless both sides changed it.
++pub fn pick<T: Clone + PartialEq + Serialize + DeserializeOwned>(a: &T, ours: &T, theirs: &T) -> T {
++    if ours == a || ours == theirs {
++        return theirs.clone();
++    }
++    if theirs == a {
++        return ours.clone();
++    }
++    let merged = (|| {
++        let [a, o, t] = [serde_json::to_value(a).ok()?, serde_json::to_value(ours).ok()?, serde_json::to_value(theirs).ok()?];
++        serde_json::from_value(merge(&a, &o, &t)).ok()
++    })();
++    merged.unwrap_or_else(|| ours.clone())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn a_change_turns_the_old_value_into_the_new_one() {
++        let old = json!({"a": 1, "b": {"c": [1, 2, 3], "d": "x"}, "gone": true, "list": [1, 2, 3, 4]});
++        let new = json!({"a": 1, "b": {"c": [1, 5, 3], "d": null}, "list": [1, 9, 9, 3, 4], "new": {"=": 1}});
++        let change = diff(&old, &new).unwrap();
++        let sent: Change = serde_json::from_str(&serde_json::to_string(&change).unwrap()).unwrap();
++        let mut got = old.clone();
++        apply(&mut got, &sent).unwrap();
++        assert_eq!(got, new);
++        assert!(diff(&new, &new).is_none());
++    }
++
++    #[test]
++    fn two_peoples_changes_to_different_members_and_items_both_stay() {
++        let a = json!({"styles": [{"id": "N", "bold": false, "size": 11}, {"id": "H", "size": 16}], "zoom": 1});
++        let o = json!({"styles": [{"id": "N", "bold": true, "size": 11}, {"id": "H", "size": 16}, {"id": "Mine"}], "zoom": 2});
++        let t = json!({"styles": [{"id": "N", "bold": false, "size": 12}, {"id": "Yours"}], "zoom": 3});
++        assert_eq!(merge(&a, &o, &t), json!({"styles": [{"id": "N", "bold": true, "size": 12}, {"id": "Yours"}, {"id": "Mine"}], "zoom": 2}));
++    }
++}
+diff --git a/crates/engine/src/collab/merge.rs b/crates/engine/src/collab/merge.rs
+new file mode 100644
+index 0000000..40c2b6f
+--- /dev/null
++++ b/crates/engine/src/collab/merge.rs
+@@ -0,0 +1,1004 @@
++//! Two people's changes to one document, as one document.
++//!
++//! [`merge`] takes the document both started from, this person's and the other's. Text merges a
++//! character at a time and paragraph marks travel with it, so typing in one paragraph, splitting
++//! it, joining it and formatting it all combine; tables merge row by row and cell by cell; the
++//! rest (styles, page setup, settings…) value by value ([`super::json`]). Where both changed the
++//! very same thing, this person's change stands: it is the later one, and goes to the room next.
++//!
++//! Lists, notes, comments, text boxes and tracked changes are found by number in the document.
++//! Two people adding one at once give out the same number, so this person's new ones move to free
++//! ones ([`Renumber`]).
++
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::sync::Arc;
++
++use serde_json::Value;
++use wordcraft_doc::para::OBJ;
++use wordcraft_doc::{Block, Blocks, Cell, CharProps, Document, InlineObject, Paragraph, Part, Pos, Row, Run, StoryRef, Table, free_id};
++
++use super::diff::{Pairs, Slot, align, drop_scraps, matches, slide, weave};
++use super::json::pick;
++
++/// Most differing blocks (or characters of one changed stretch) compared one by one; past it the
++/// stretch counts as rewritten.
++const CAP: usize = 2_000;
++
++/// A place in this person's document, moved along by [`merge`].
++#[derive(Clone, Debug, PartialEq)]
++pub struct Place {
++    pub pos: Pos,
++    /// It belongs to what follows it (an equation, a picture) rather than to the text before it
++    /// (a caret).
++    pub next: bool,
++}
++
++impl Place {
++    pub fn caret(pos: Pos) -> Place {
++        Place { pos, next: false }
++    }
++    pub fn object(pos: Pos) -> Place {
++        Place { pos, next: true }
++    }
++}
++
++/// The same content: by address first, as an unchanged block is shared.
++pub fn same_block(a: &Arc<Block>, b: &Arc<Block>) -> bool {
++    Arc::ptr_eq(a, b)
++        || match (&**a, &**b) {
++            (Block::Para(x), Block::Para(y)) => x == y,
++            (Block::Table(x), Block::Table(y)) => {
++                x.props == y.props
++                    && x.grid == y.grid
++                    && x.controls == y.controls
++                    && x.rows.len() == y.rows.len()
++                    && x.rows.iter().zip(&y.rows).all(|(p, q)| same_row(p, q))
++            }
++            _ => false,
++        }
++}
++
++pub fn same_blocks(a: &Blocks, b: &Blocks) -> bool {
++    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_block(x, y))
++}
++
++fn same_row(a: &Row, b: &Row) -> bool {
++    a.props == b.props && a.controls == b.controls && a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(|(x, y)| same_cell(x, y))
++}
++
++fn same_cell(a: &Cell, b: &Cell) -> bool {
++    a.props == b.props && a.controls == b.controls && same_blocks(&a.blocks, &b.blocks)
++}
++
++/// What is known of where the changes were made, which the texts alone can't always tell.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Hints {
++    /// This person's caret, in ours.
++    pub ours: Option<Pos>,
++    /// The other's caret, in theirs.
++    pub theirs: Option<Pos>,
++    /// The end of what this person typed last, in the base: what they typed since goes on from
++    /// there, ahead of what the other put in at the same spot.
++    pub typed_to: Option<Pos>,
++}
++
++/// `ours` and `theirs`, both made from `base`, as one document. `places` are in ours and come
++/// back where they are in the result.
++pub fn merge(base: &Document, ours: &Document, theirs: &Document, hints: &Hints, places: &mut [Place]) -> Document {
++    let mut out = theirs.clone();
++    // What was kept from this person's own file is about their copy.
++    out.kept = ours.kept.clone();
++    out.missing_pictures = ours.missing_pictures.clone();
++
++    let numbers = Renumber::new(base, ours, theirs);
++    let moved;
++    let mut hints = hints.clone();
++    let ours = if numbers.is_empty() {
++        ours
++    } else {
++        moved = numbers.document(base, ours);
++        for p in places.iter_mut().map(|p| &mut p.pos).chain(&mut hints.ours) {
++            if let StoryRef::Part(id) = &mut p.story {
++                *id = numbers.part(*id);
++            }
++        }
++        &moved
++    };
++
++    let mut m = Merger { places, hints: Default::default() };
++    let at = m.places_in(StoryRef::Body);
++    m.hint(&hints, StoryRef::Body);
++    out.body = m.blocks([&base.body, &ours.body, &theirs.body], &at, 0);
++    for (id, part) in &ours.parts {
++        let at = m.places_in(StoryRef::Part(*id));
++        match (base.parts.get(id), theirs.parts.get(id)) {
++            (Some(a), Some(t)) => {
++                m.hint(&hints, StoryRef::Part(*id));
++                let blocks = m.blocks([&a.blocks, &part.blocks, &t.blocks], &at, 0);
++                let kind = if part.kind == a.kind { t.kind } else { part.kind };
++                out.parts.insert(*id, Part { kind, blocks, body: pick(&a.body, &part.body, &t.body) });
++            }
++            // They took it away.
++            (Some(_), None) => {}
++            (None, _) => {
++                out.parts.insert(*id, part.clone());
++            }
++        }
++    }
++    for id in base.parts.keys().filter(|id| !ours.parts.contains_key(id)) {
++        out.parts.remove(id);
++    }
++    merge_rest(&mut out, base, ours, theirs);
++    out.ensure_nonempty();
++    out
++}
++
++/// Everything but the stories.
++fn merge_rest(out: &mut Document, base: &Document, ours: &Document, theirs: &Document) {
++    if !Arc::ptr_eq(&ours.styles, &base.styles) && !Arc::ptr_eq(&ours.styles, &theirs.styles) {
++        out.styles = Arc::new(pick(&*base.styles, &*ours.styles, &*theirs.styles));
++    }
++    if !Arc::ptr_eq(&ours.numbering, &base.numbering) && !Arc::ptr_eq(&ours.numbering, &theirs.numbering) {
++        out.numbering = Arc::new(pick(&*base.numbering, &*ours.numbering, &*theirs.numbering));
++    }
++    out.last_section = pick(&base.last_section, &ours.last_section, &theirs.last_section);
++    out.comments = pick_map(&base.comments, &ours.comments, &theirs.comments, pick);
++    out.revisions = revisions(ours, theirs);
++    out.settings = pick(&base.settings, &ours.settings, &theirs.settings);
++    out.core = pick(&base.core, &ours.core, &theirs.core);
++    out.sources = pick(&base.sources, &ours.sources, &theirs.sources);
++    out.custom_props = pick(&base.custom_props, &ours.custom_props, &theirs.custom_props);
++    out.footnote_separators = pick(&base.footnote_separators, &ours.footnote_separators, &theirs.footnote_separators);
++    out.endnote_separators = pick(&base.endnote_separators, &ours.endnote_separators, &theirs.endnote_separators);
++    out.glossary = pick(&base.glossary, &ours.glossary, &theirs.glossary);
++    out.fit_state = pick(&base.fit_state, &ours.fit_state, &theirs.fit_state);
++    let bytes = |a: &Arc<Vec<u8>>, o: &Arc<Vec<u8>>, t: &Arc<Vec<u8>>| if Arc::ptr_eq(a, o) || a == o { t.clone() } else { o.clone() };
++    out.media = pick_map(&base.media, &ours.media, &theirs.media, bytes);
++    out.passthrough = pick_map(&base.passthrough, &ours.passthrough, &theirs.passthrough, bytes);
++}
++
++/// Merges two maps key by key: what one side added, changed or took away is so in the result.
++fn pick_map<K: Ord + Clone, V: Clone>(a: &BTreeMap<K, V>, o: &BTreeMap<K, V>, t: &BTreeMap<K, V>, both: impl Fn(&V, &V, &V) -> V) -> BTreeMap<K, V> {
++    let mut out = t.clone();
++    for (k, v) in o {
++        match (a.get(k), t.get(k)) {
++            (Some(was), Some(now)) => {
++                out.insert(k.clone(), both(was, v, now));
++            }
++            (Some(_), None) => {}
++            (None, _) => {
++                out.insert(k.clone(), v.clone());
++            }
++        }
++    }
++    for k in a.keys().filter(|k| !o.contains_key(*k)) {
++        out.remove(k);
++    }
++    out
++}
++
++/// Their revisions with ours after them; [`Renumber`] made room for ours already.
++fn revisions(ours: &Document, theirs: &Document) -> Vec<wordcraft_doc::Revision> {
++    let mut out = theirs.revisions.clone();
++    out.extend(ours.revisions.iter().skip(theirs.revisions.len()).cloned());
++    out
++}
++
++/// New numbers for what this person added under a number the others gave out as well.
++#[derive(Default, Debug)]
++struct Renumber {
++    parts: BTreeMap<u32, u32>,
++    comments: BTreeMap<u32, u32>,
++    nums: BTreeMap<u32, u32>,
++    abstracts: BTreeMap<u32, u32>,
++    media: BTreeMap<String, String>,
++    /// Ours to the result's; empty when every one stays.
++    revisions: BTreeMap<u32, u32>,
++    /// The revision list ours use from now on.
++    revision_list: Option<Vec<wordcraft_doc::Revision>>,
++}
++
++/// New numbers for the ones in `ours` that `base` doesn't have and `theirs` does.
++fn clashes(base: &[u32], ours: &[u32], theirs: &[u32], min: u32) -> BTreeMap<u32, u32> {
++    let known: HashSet<u32> = base.iter().copied().collect();
++    let taken: HashSet<u32> = theirs.iter().copied().collect();
++    let mut used: Vec<u32> = base.iter().chain(ours).chain(theirs).copied().collect();
++    let mut out = BTreeMap::new();
++    for id in ours.iter().filter(|id| !known.contains(id) && taken.contains(id)) {
++        let Some(new) = free_id(used.iter().max().copied(), used.iter().copied(), min) else { continue };
++        used.push(new);
++        out.insert(*id, new);
++    }
++    out
++}
++
++impl Renumber {
++    fn new(base: &Document, ours: &Document, theirs: &Document) -> Renumber {
++        let keys = |d: &Document| d.parts.keys().copied().collect::<Vec<_>>();
++        let comments = |d: &Document| d.comments.keys().copied().collect::<Vec<_>>();
++        let mut out = Renumber {
++            parts: clashes(&keys(base), &keys(ours), &keys(theirs), 1),
++            comments: clashes(&comments(base), &comments(ours), &comments(theirs), 0),
++            ..Renumber::default()
++        };
++        if !Arc::ptr_eq(&ours.numbering, &base.numbering) && !Arc::ptr_eq(&theirs.numbering, &base.numbering) {
++            let nums = |d: &Document| d.numbering.nums.iter().map(|n| n.id).collect::<Vec<_>>();
++            let abstracts = |d: &Document| d.numbering.abstracts.iter().map(|n| n.id).collect::<Vec<_>>();
++            out.nums = clashes(&nums(base), &nums(ours), &nums(theirs), 1);
++            out.abstracts = clashes(&abstracts(base), &abstracts(ours), &abstracts(theirs), 0);
++        }
++        for (key, bytes) in ours.media.iter().filter(|(k, _)| !base.media.contains_key(*k)) {
++            if theirs.media.get(key).is_some_and(|b| !Arc::ptr_eq(b, bytes) && b != bytes) {
++                let ext = key.rsplit_once('.').map_or("png", |(_, e)| e);
++                let taken = |k: &String| ours.media.contains_key(k) || theirs.media.contains_key(k) || out.media.values().any(|v| v == k);
++                if let Some(new) = (1..=u32::MAX).map(|n| format!("image{n}.{ext}")).find(|k| !taken(k)) {
++                    out.media.insert(key.clone(), new);
++                }
++            }
++        }
++        out.place_revisions(ours, theirs);
++        out
++    }
++
++    /// A tracked change is known by its place in the document's list, so ours that aren't in
++    /// theirs at the same place go after theirs.
++    fn place_revisions(&mut self, ours: &Document, theirs: &Document) {
++        let same = ours.revisions.iter().zip(&theirs.revisions).take_while(|(a, b)| a == b).count();
++        if same == ours.revisions.len().min(theirs.revisions.len()) {
++            return;
++        }
++        let mut list = theirs.revisions.clone();
++        for (i, r) in ours.revisions.iter().enumerate() {
++            if theirs.revisions.get(i) != Some(r) {
++                if let (Ok(from), Ok(to)) = (u32::try_from(i), u32::try_from(list.len())) {
++                    self.revisions.insert(from, to);
++                }
++                list.push(r.clone());
++            }
++        }
++        self.revision_list = Some(list);
++    }
++
++    fn is_empty(&self) -> bool {
++        self.parts.is_empty()
++            && self.comments.is_empty()
++            && self.nums.is_empty()
++            && self.abstracts.is_empty()
++            && self.media.is_empty()
++            && self.revision_list.is_none()
++    }
++
++    fn part(&self, id: u32) -> u32 {
++        self.parts.get(&id).copied().unwrap_or(id)
++    }
++
++    /// `ours` with the new numbers, everywhere they are used.
++    fn document(&self, base: &Document, ours: &Document) -> Document {
++        let mut out = ours.clone();
++        // What this person didn't touch uses no number of theirs.
++        let untouched: HashSet<*const Block> = base.body.iter().chain(base.parts.values().flat_map(|p| &p.blocks)).map(Arc::as_ptr).collect();
++        let blocks = |bl: &mut Blocks| {
++            for b in bl.iter_mut().filter(|b| !untouched.contains(&Arc::as_ptr(b))) {
++                if let Some(new) = self.value(&**b) {
++                    *b = Arc::new(new);
++                }
++            }
++        };
++        blocks(&mut out.body);
++        for (id, mut part) in std::mem::take(&mut out.parts) {
++            blocks(&mut part.blocks);
++            part.body.next = part.body.next.map(|n| self.part(n));
++            out.parts.insert(self.part(id), part);
++        }
++        for (id, mut c) in std::mem::take(&mut out.comments) {
++            c.part = self.part(c.part);
++            c.parent = c.parent.map(|p| self.comments.get(&p).copied().unwrap_or(p));
++            out.comments.insert(self.comments.get(&id).copied().unwrap_or(id), c);
++        }
++        if !self.nums.is_empty() || !self.abstracts.is_empty() {
++            let numbering = Arc::make_mut(&mut out.numbering);
++            let known: HashSet<u32> = base.numbering.abstracts.iter().map(|a| a.id).collect();
++            for a in &mut numbering.abstracts {
++                a.id = self.abstracts.get(&a.id).copied().unwrap_or(a.id);
++            }
++            for n in &mut numbering.nums {
++                n.id = self.nums.get(&n.id).copied().unwrap_or(n.id);
++                if !known.contains(&n.abstract_id) {
++                    n.abstract_id = self.abstracts.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
++                }
++            }
++        }
++        if !Arc::ptr_eq(&out.styles, &base.styles)
++            && let Some(styles) = self.value(&*out.styles)
++        {
++            out.styles = Arc::new(styles);
++        }
++        if let Some(section) = self.value(&out.last_section) {
++            out.last_section = section;
++        }
++        out.media = std::mem::take(&mut out.media).into_iter().map(|(k, v)| (self.media.get(&k).cloned().unwrap_or(k), v)).collect();
++        if let Some(list) = &self.revision_list {
++            out.revisions = list.clone();
++        }
++        out
++    }
++
++    /// `v` with the new numbers, or `None` when it uses none of the old ones.
++    fn value<T: serde::Serialize + serde::de::DeserializeOwned>(&self, v: &T) -> Option<T> {
++        let mut json = serde_json::to_value(v).ok()?;
++        self.walk(&mut json).then(|| serde_json::from_value(json).ok()).flatten()
++    }
++
++    fn walk(&self, v: &mut Value) -> bool {
++        match v {
++            Value::Array(list) => {
++                let mut did = false;
++                for v in list {
++                    did |= self.walk(v);
++                }
++                did
++            }
++            Value::Object(map) => {
++                let kind = map.get("type").and_then(Value::as_str).unwrap_or_default().to_owned();
++                let mut did = false;
++                for (k, v) in map.iter_mut() {
++                    let numbers = match (k.as_str(), kind.as_str()) {
++                        ("id", "noteRef") | ("story", "shape") => Some(&self.parts),
++                        ("id", "commentStart" | "commentEnd") => Some(&self.comments),
++                        ("ins" | "del" | "rev", _) => Some(&self.revisions),
++                        ("num", _) => Some(&self.nums),
++                        _ => None,
++                    };
++                    if let Some(new) = numbers.zip(v.as_u64().and_then(|n| u32::try_from(n).ok())).and_then(|(m, n)| m.get(&n)) {
++                        *v = Value::from(*new);
++                        did = true;
++                    } else if let ("media", Some(new)) = (k.as_str(), v.as_str().and_then(|s| self.media.get(s))) {
++                        *v = Value::from(new.clone());
++                        did = true;
++                    } else if matches!(k.as_str(), "headers" | "footers") && v.is_object() {
++                        for id in v.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
++                            if let Some(new) = id.as_u64().and_then(|n| u32::try_from(n).ok()).and_then(|n| self.parts.get(&n)) {
++                                *id = Value::from(*new);
++                                did = true;
++                            }
++                        }
++                    } else {
++                        did |= self.walk(v);
++                    }
++                }
++                did
++            }
++            _ => false,
++        }
++    }
++}
++
++/// One item of a stretch of text: a character (or the object in its place), a paragraph's end, or
++/// a table.
++#[derive(Clone, Copy)]
++enum Token<'a> {
++    Char(char, &'a CharProps, Option<&'a InlineObject>),
++    Mark(&'a Arc<Block>, &'a Paragraph),
++    Table(&'a Arc<Block>, &'a Table),
++}
++
++/// A stretch of blocks as tokens, with where each block starts.
++struct Tokens<'a> {
++    list: Vec<Token<'a>>,
++    starts: Vec<usize>,
++}
++
++impl<'a> Tokens<'a> {
++    fn new(blocks: &'a [Arc<Block>]) -> Tokens<'a> {
++        let mut out = Tokens { list: Vec::new(), starts: Vec::new() };
++        for b in blocks {
++            out.starts.push(out.list.len());
++            match &**b {
++                Block::Table(t) => out.list.push(Token::Table(b, t)),
++                Block::Para(p) => {
++                    let mut runs = p.runs.iter();
++                    let (mut props, mut left) = runs.next().map_or((&p.mark, usize::MAX), |r| (&r.props, r.len));
++                    let mut objects = p.objects.iter();
++                    for c in p.text.chars() {
++                        while left == 0 {
++                            (props, left) = runs.next().map_or((&p.mark, usize::MAX), |r| (&r.props, r.len));
++                        }
++                        out.list.push(Token::Char(c, props, if c == OBJ { objects.next() } else { None }));
++                        left = left.saturating_sub(c.len_utf8());
++                    }
++                    out.list.push(Token::Mark(b, p));
++                }
++            }
++        }
++        out
++    }
++
++    /// What this stretch and `new`, made from it, share; `caret` is the token of `new` its author's
++    /// caret is before.
++    fn pair(&self, new: &Tokens, caret: Option<usize>) -> Option<Pairs> {
++        let (n, m) = (self.list.len(), new.list.len());
++        let mut out = matches(n, m, CAP, |i, j| self.list.get(i).zip(new.list.get(j)).is_some_and(|(p, q)| same_token(*p, *q)))?;
++        drop_scraps(&mut out, n, m, |i| matches!(self.list.get(i), Some(Token::Char(c, ..)) if *c != OBJ));
++        let of = |is_new: bool| if is_new { &new.list } else { &self.list };
++        let same = |is_new, x: usize, y: usize| of(is_new).get(x).zip(of(is_new).get(y)).is_some_and(|(p, q)| same_token(*p, *q));
++        slide(&mut out, n, m, same, caret, |is_new, i| cut(of(is_new), i));
++        Some(out)
++    }
++
++    /// The token at byte `off` of block `b`.
++    fn at(&self, b: usize, off: usize) -> usize {
++        let start = self.starts.get(b).copied().unwrap_or(self.list.len());
++        let mut bytes = 0;
++        let mut i = start;
++        while let Some(Token::Char(c, ..)) = self.list.get(i) {
++            if bytes >= off {
++                break;
++            }
++            bytes += c.len_utf8();
++            i += 1;
++        }
++        i
++    }
++}
++
++/// How clean a cut before `list[i]` is: between paragraphs, after or before a space, beside a
++/// sign, inside a word.
++fn cut(list: &[Token], i: usize) -> usize {
++    let side = |t: Option<&Token>| match t {
++        Some(Token::Char(c, ..)) if c.is_whitespace() => 2,
++        Some(Token::Char(c, ..)) => usize::from(!c.is_alphanumeric()),
++        _ => 4,
++    };
++    side(i.checked_sub(1).and_then(|i| list.get(i))).max(side(list.get(i)))
++}
++
++/// Which blocks of `new` are blocks of `old`, and whether unchanged.
++///
++/// Unchanged blocks are shared, so those split the lists first. Between them, as many blocks on
++/// both sides that mostly read alike are the same ones, changed: a change all over the document
++/// (Replace All) then still merges paragraph by paragraph.
++fn pair_blocks(old: &Blocks, new: &Blocks) -> Vec<(usize, usize, bool)> {
++    let mut out = Vec::with_capacity(old.len());
++    let (mut i, mut j) = (0, 0);
++    for (x, y) in shared_blocks(old, new).into_iter().chain(std::iter::once((old.len(), new.len()))) {
++        pair_changed(old, new, (i, x), (j, y), &mut out);
++        if x < old.len() {
++            out.push((x, y, true));
++        }
++        (i, j) = (x + 1, y + 1);
++    }
++    out
++}
++
++/// The most blocks both lists share by address, in the same order in both.
++fn shared_blocks(old: &Blocks, new: &Blocks) -> Pairs {
++    let head = old.iter().zip(new).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
++    let most = old.len().min(new.len()) - head;
++    let tail = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
++    let (old_end, new_end) = (old.len() - tail, new.len() - tail);
++    // Where each is in `new`; `None` for one that is there twice.
++    let mut at: HashMap<*const Block, Option<usize>> = HashMap::new();
++    for (j, b) in new.iter().enumerate().take(new_end).skip(head) {
++        at.entry(Arc::as_ptr(b)).and_modify(|x| *x = None).or_insert(Some(j));
++    }
++    // The longest rising run of those places: `ends[n]` ends the best run of `n + 1`, `before`
++    // says what comes ahead of each.
++    let found: Pairs = old.iter().enumerate().take(old_end).skip(head).filter_map(|(i, b)| Some((i, (*at.get(&Arc::as_ptr(b))?)?))).collect();
++    let mut ends: Vec<usize> = Vec::new();
++    let mut before: Vec<Option<usize>> = Vec::with_capacity(found.len());
++    let place = |n: usize| found.get(n).map(|p| p.1);
++    for (n, (_, j)) in found.iter().enumerate() {
++        let len = ends.partition_point(|e| place(*e) < Some(*j));
++        before.push(len.checked_sub(1).and_then(|l| ends.get(l).copied()));
++        match ends.get_mut(len) {
++            Some(e) => *e = n,
++            None => ends.push(n),
++        }
++    }
++    let mut run: Pairs =
++        std::iter::successors(ends.last().copied(), |n| before.get(*n).copied().flatten()).filter_map(|n| found.get(n).copied()).collect();
++    run.reverse();
++    let tail = (0..tail).map(|n| (old_end + n, new_end + n));
++    (0..head).map(|i| (i, i)).chain(run).chain(tail).collect()
++}
++
++/// [`pair_blocks`] for blocks `i..x` and `j..y`, which share none.
++fn pair_changed(old: &Blocks, new: &Blocks, (i, x): (usize, usize), (j, y): (usize, usize), out: &mut Vec<(usize, usize, bool)>) {
++    /// Most differing blocks compared one by one.
++    const FEW: usize = 200;
++    if x == i || y == j {
++        return;
++    }
++    let pair = |i: usize, j: usize| old.get(i).zip(new.get(j));
++    let one_to_one = |(i, x): (usize, usize), (j, y): (usize, usize)| -> Vec<(usize, usize, bool)> {
++        if x - i != y - j {
++            return Vec::new();
++        }
++        let like = |(i, j)| pair(i, j).and_then(|(p, q)| alike(p, q).then(|| (i, j, same_block(p, q))));
++        let found: Vec<_> = (i..x).zip(j..y).filter_map(like).collect();
++        if 4 * found.len() >= 3 * (x - i) { found } else { Vec::new() }
++    };
++    let all = one_to_one((i, x), (j, y));
++    if !all.is_empty() {
++        out.extend(all);
++        return;
++    }
++    let same = |m, n| pair(i + m, j + n).is_some_and(|(p, q)| same_block(p, q));
++    let (mut from_i, mut from_j) = (i, j);
++    let ends = matches(x - i, y - j, FEW, same).unwrap_or_default();
++    for (m, n) in ends.into_iter().map(|(m, n)| (i + m, j + n)).chain(std::iter::once((x, y))) {
++        out.extend(one_to_one((from_i, m), (from_j, n)));
++        if m < x {
++            out.push((m, n, true));
++        }
++        (from_i, from_j) = (m + 1, n + 1);
++    }
++}
++
++/// At least half of the longer text is the start and end both have; for tables, see
++/// [`same_token`].
++fn alike(a: &Arc<Block>, b: &Arc<Block>) -> bool {
++    match (&**a, &**b) {
++        (Block::Para(p), Block::Para(q)) => {
++            let (x, y) = (p.text.as_bytes(), q.text.as_bytes());
++            let short = x.len().min(y.len());
++            let head = x.iter().zip(y).take_while(|(c, d)| c == d).count();
++            let tail = x.iter().rev().zip(y.iter().rev()).take(short - head).take_while(|(c, d)| c == d).count();
++            2 * (head + tail) >= x.len().max(y.len())
++        }
++        (Block::Table(p), Block::Table(q)) => same_token(Token::Table(a, p), Token::Table(b, q)),
++        _ => false,
++    }
++}
++
++/// The same item before and after a change, whatever its formatting.
++fn same_token(a: Token, b: Token) -> bool {
++    match (a, b) {
++        (Token::Char(x, _, o), Token::Char(y, _, p)) => x == y && same_object(o, p),
++        (Token::Mark(..), Token::Mark(..)) | (Token::Table(..), Token::Table(..)) => true,
++        _ => false,
++    }
++}
++
++fn same_object(a: Option<&InlineObject>, b: Option<&InlineObject>) -> bool {
++    use InlineObject as I;
++    let (Some(a), Some(b)) = (a, b) else { return a.is_none() && b.is_none() };
++    match (a, b) {
++        (I::NoteRef { id: x, .. }, I::NoteRef { id: y, .. })
++        | (I::CommentStart { id: x }, I::CommentStart { id: y })
++        | (I::CommentEnd { id: x }, I::CommentEnd { id: y })
++        | (I::PermStart { id: x, .. }, I::PermStart { id: y, .. })
++        | (I::PermEnd { id: x }, I::PermEnd { id: y }) => x == y,
++        (I::BookmarkStart { name: x }, I::BookmarkStart { name: y }) | (I::BookmarkEnd { name: x }, I::BookmarkEnd { name: y }) => x == y,
++        (I::Image { media: x, .. }, I::Image { media: y, .. }) => x == y,
++        (I::Shape { story: x, .. }, I::Shape { story: y, .. }) => x == y,
++        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
++    }
++}
++
++/// Where an item of ours went: its block in the result, and its first and last byte there.
++type Went = Option<(usize, usize, usize)>;
++
++/// The result's paragraphs as their text comes in.
++#[derive(Default)]
++struct Builder {
++    out: Blocks,
++    para: Option<Paragraph>,
++    /// The formatting of the last run, as an index into `pool`.
++    run: usize,
++    pool: Vec<CharProps>,
++    /// Formatting merged already, by the addresses it was merged from.
++    known: HashMap<[usize; 3], usize>,
++}
++
++impl Builder {
++    fn props(&mut self, from: [&CharProps; 3]) -> usize {
++        let key = from.map(|p| std::ptr::from_ref(p) as usize);
++        if let Some(i) = self.known.get(&key) {
++            return *i;
++        }
++        let [a, o, t] = from;
++        self.pool.push(pick(a, o, t));
++        self.known.insert(key, self.pool.len() - 1);
++        self.pool.len() - 1
++    }
++
++    fn char(&mut self, c: char, props: usize, object: Option<InlineObject>) -> Went {
++        let block = self.out.len();
++        let fresh = self.para.is_none();
++        let p = self.para.get_or_insert_with(Paragraph::new);
++        let start = p.text.len();
++        p.text.push(c);
++        p.objects.extend(object);
++        let props_of = self.pool.get(props).cloned().unwrap_or_default();
++        match p.runs.last_mut() {
++            Some(r) if !fresh && (self.run == props || r.props == props_of) => r.len += c.len_utf8(),
++            _ => p.runs.push(Run { len: c.len_utf8(), props: props_of }),
++        }
++        self.run = props;
++        Some((block, start, start + c.len_utf8()))
++    }
++
++    /// Ends the paragraph; one that came out as it is in `like` stays that very block, so nothing
++    /// is laid out again.
++    fn mark(&mut self, end: Paragraph, like: &[&Arc<Block>]) -> Went {
++        let mut p = self.para.take().unwrap_or_default();
++        (p.props, p.mark, p.section) = (end.props, end.mark, end.section);
++        let (block, off) = (self.out.len(), p.text.len());
++        let new = like.iter().find(|b| b.as_para() == Some(&p)).map(|b| Arc::clone(b));
++        self.out.push(new.unwrap_or_else(|| Arc::new(Block::Para(p))));
++        Some((block, off, off))
++    }
++
++    /// Text whose paragraph mark went away is a paragraph still.
++    fn flush(&mut self, end: Option<&Paragraph>) {
++        if self.para.is_some() {
++            let mut like = Paragraph::new();
++            if let Some(p) = end {
++                (like.props, like.mark) = (p.props.clone(), p.mark.clone());
++            }
++            self.mark(like, &[]);
++        }
++    }
++}
++
++fn mark_of(p: &Paragraph) -> Paragraph {
++    Paragraph { props: p.props.clone(), mark: p.mark.clone(), section: p.section.clone(), ..Paragraph::new() }
++}
++
++/// A hint for the list of blocks being merged: the rest of its path, and the byte.
++type Hint = Option<(Vec<u32>, usize)>;
++
++/// [`Hints`] in the order base (`typed_to`), ours, theirs.
++type HintsHere = [Hint; 3];
++
++struct Merger<'p> {
++    places: &'p mut [Place],
++    hints: HintsHere,
++}
++
++impl Merger<'_> {
++    fn places_in(&self, story: StoryRef) -> Vec<usize> {
++        (0..self.places.len()).filter(|i| self.places.get(*i).is_some_and(|p| p.pos.story == story)).collect()
++    }
++
++    fn hint(&mut self, h: &Hints, story: StoryRef) {
++        self.hints = [&h.typed_to, &h.ours, &h.theirs].map(|p| p.as_ref().filter(|p| p.story == story).map(|p| (p.path.0.clone(), p.off)));
++    }
++
++    /// The hints inside item `at` ([base, ours, theirs]) of the list being merged, putting back
++    /// those for the list itself with [`std::mem::replace`] once done.
++    fn hints_inside(&self, at: [usize; 3]) -> HintsHere {
++        let mut out = self.hints.clone();
++        for (h, i) in out.iter_mut().zip(at) {
++            *h = h
++                .take()
++                .filter(|(path, _)| path.len() > 1 && path.first().is_some_and(|x| *x as usize == i))
++                .map(|(path, off)| (path.get(1..).unwrap_or_default().to_vec(), off));
++        }
++        out
++    }
++
++    /// The token hint `which` is before, in a stretch that starts at block `from`.
++    fn hint_token(&self, which: usize, tokens: &Tokens, from: usize) -> Option<usize> {
++        let (path, off) = self.hints.get(which)?.as_ref()?;
++        let [block] = path.as_slice() else { return None };
++        let b = (*block as usize).checked_sub(from).filter(|b| *b < tokens.starts.len())?;
++        Some(tokens.at(b, *off))
++    }
++
++    /// Index `d` of the path of place `i`.
++    fn index(&self, i: usize, d: usize) -> usize {
++        self.places.get(i).and_then(|p| p.pos.path.0.get(d)).copied().unwrap_or(0) as usize
++    }
++
++    fn set_index(&mut self, i: usize, d: usize, to: usize) {
++        if let Some(x) = self.places.get_mut(i).and_then(|p| p.pos.path.0.get_mut(d)) {
++            *x = u32::try_from(to).unwrap_or(u32::MAX);
++        }
++    }
++
++    /// The places among `at` whose index `d` is in `range`.
++    fn among(&self, at: &[usize], d: usize, range: std::ops::Range<usize>) -> Vec<usize> {
++        at.iter().copied().filter(|i| range.contains(&self.index(*i, d))).collect()
++    }
++
++    /// Merges one list of blocks ([base, ours, theirs]); `at` are the places in it, `d` the depth
++    /// of its indexes in their paths.
++    fn blocks(&mut self, [a, o, t]: [&Blocks; 3], at: &[usize], d: usize) -> Blocks {
++        let ours = pair_blocks(a, o);
++        // By block of the base.
++        let mut theirs: Vec<Option<(usize, bool)>> = vec![None; a.len()];
++        for (x, z, same) in pair_blocks(a, t) {
++            if let Some(at) = theirs.get_mut(x) {
++                *at = Some((z, same));
++            }
++        }
++        let mut out: Blocks = Vec::with_capacity(o.len().max(t.len()));
++        let (mut i, mut j, mut k, mut kept) = (0, 0, 0, 0);
++        // What of ours is unchanged since the last block unchanged on both sides.
++        let ends = ours.iter().map(|(x, y, same)| (*x, *y, *same, theirs.get(*x).copied().flatten()));
++        for (x, y, same, z) in ends.chain(std::iter::once((a.len(), o.len(), true, Some((t.len(), true))))) {
++            let Some((z, theirs_same)) = z else {
++                kept += usize::from(same);
++                continue;
++            };
++            let parts = [a.get(i..x).unwrap_or_default(), o.get(j..y).unwrap_or_default(), t.get(k..z).unwrap_or_default()];
++            let unchanged = kept == x - i && kept == y - j;
++            let theirs_unchanged = z - k == x - i && theirs.get(i..x).is_some_and(|all| all.iter().all(|p| matches!(p, Some((_, true)))));
++            self.stretch(&mut out, parts, (unchanged, theirs_unchanged), at, (d, [i, j, k]));
++            if !(same && theirs_same) {
++                let one = [a.get(x..x + 1).unwrap_or_default(), o.get(y..y + 1).unwrap_or_default(), t.get(z..z + 1).unwrap_or_default()];
++                self.stretch(&mut out, one, (same, theirs_same), at, (d, [x, y, z]));
++            } else if let Some(b) = o.get(y) {
++                for p in self.among(at, d, y..y + 1) {
++                    self.set_moved(p, d, out.len());
++                }
++                out.push(b.clone());
++            }
++            (i, j, k, kept) = (x + 1, y + 1, z + 1, 0);
++        }
++        self.settle(at);
++        out
++    }
++
++    /// Moves index `d` of place `p`, marked so the same walk doesn't take it for one not yet
++    /// moved.
++    fn set_moved(&mut self, p: usize, d: usize, to: usize) {
++        self.set_index(p, d, to | MOVED);
++    }
++
++    fn settle(&mut self, at: &[usize]) {
++        for p in at {
++            if let Some(place) = self.places.get_mut(*p) {
++                for x in &mut place.pos.path.0 {
++                    *x &= !(MOVED as u32);
++                }
++            }
++        }
++    }
++
++    /// Merges a stretch both may have changed onto the end of `out`. `same`: whether ours, and
++    /// theirs, is as it was. `(d, starts)`: the depth, and the stretch's first block in each.
++    fn stretch(&mut self, out: &mut Blocks, [a, o, t]: [&[Arc<Block>]; 3], same: (bool, bool), at: &[usize], (d, starts): (usize, [usize; 3])) {
++        let from = starts[1];
++        let here = self.among(at, d, from..from + o.len());
++        if same.1 {
++            for p in here {
++                let to = out.len() + self.index(p, d) - from;
++                self.set_moved(p, d, to);
++            }
++            out.extend(o.iter().cloned());
++        } else if same.0 && here.is_empty() {
++            out.extend(t.iter().cloned());
++        } else {
++            self.text(out, [a, o, t], same.0, &here, (d, starts));
++        }
++    }
++
++    fn text(&mut self, out: &mut Blocks, [a, o, t]: [&[Arc<Block>]; 3], ours_same: bool, here: &[usize], (d, starts): (usize, [usize; 3])) {
++        let from = starts[1];
++        let (ta, to, tt) = (Tokens::new(a), Tokens::new(o), Tokens::new(t));
++        let (at_o, at_t) = (self.hint_token(1, &to, starts[1]), self.hint_token(2, &tt, starts[2]));
++        let (Some(ours), Some(theirs)) = (ta.pair(&to, at_o), ta.pair(&tt, at_t)) else {
++            // Rewritten from top to bottom on one side: ours if we changed it, else theirs.
++            let first = out.len();
++            let new = if ours_same { t } else { o };
++            for p in here {
++                let to = first + (self.index(*p, d) - from).min(new.len().saturating_sub(1));
++                self.set_moved(*p, d, to);
++            }
++            out.extend(new.iter().cloned());
++            return;
++        };
++        let mut b = Builder { out: std::mem::take(out), ..Builder::default() };
++        let mut went: Vec<Went> = vec![None; to.list.len()];
++        let typed_to = self.hint_token(0, &ta, starts[0]);
++        for slot in weave(ta.list.len(), &ours, to.list.len(), &theirs, tt.list.len(), typed_to) {
++            let (x, y, z) = match slot {
++                Slot::Kept(i, j, k) => (ta.list.get(i), to.list.get(j), tt.list.get(k)),
++                Slot::Ours(j) => (None, to.list.get(j), None),
++                Slot::Theirs(k) => (None, None, tt.list.get(k)),
++            };
++            let landed = match (x, y.or(z)) {
++                (Some(x), Some(_)) => y.zip(z).and_then(|(y, z)| {
++                    let block = |t: &Tokens, i: usize, from: usize| from + t.starts.binary_search(&i).unwrap_or_default();
++                    let outer = self.hints.clone();
++                    if let (Token::Table(..), Slot::Kept(i, j, k)) = (*x, slot) {
++                        self.hints = self.hints_inside([block(&ta, i, starts[0]), block(&to, j, starts[1]), block(&tt, k, starts[2])]);
++                    }
++                    let landed = self.kept(&mut b, [*x, *y, *z], here, (d, from, &to, slot));
++                    self.hints = outer;
++                    landed
++                }),
++                (None, Some(new)) => self.added(&mut b, *new, here, (d, from, &to, slot)),
++                _ => None,
++            };
++            if let Slot::Kept(_, j, _) | Slot::Ours(j) = slot
++                && let Some(w) = went.get_mut(j)
++            {
++                *w = landed;
++            }
++        }
++        let last = o.iter().rev().chain(t.iter().rev()).find_map(|b| b.as_para());
++        b.flush(last);
++        *out = b.out;
++        self.follow(&to, &went, here, (d, from), out.len());
++    }
++
++    /// An item in all three.
++    fn kept(&mut self, b: &mut Builder, items: [Token; 3], here: &[usize], (d, from, to, slot): (usize, usize, &Tokens, Slot)) -> Went {
++        match items {
++            [Token::Char(c, pa, oa), Token::Char(_, po, oo), Token::Char(_, pt, ot)] => {
++                let props = b.props([pa, po, pt]);
++                let object = oa.zip(oo).zip(ot).map(|((a, o), t)| pick(a, o, t));
++                b.char(c, props, object)
++            }
++            [Token::Mark(_, a), Token::Mark(bo, o), Token::Mark(bt, t)] => {
++                let end = Paragraph {
++                    props: pick(&a.props, &o.props, &t.props),
++                    mark: pick(&a.mark, &o.mark, &t.mark),
++                    section: pick(&a.section, &o.section, &t.section),
++                    ..Paragraph::new()
++                };
++                b.mark(end, &[bo, bt])
++            }
++            [Token::Table(_, a), Token::Table(bo, o), Token::Table(bt, t)] => {
++                b.flush(None);
++                let at = b.out.len();
++                let inside = self.in_table(to, slot, here, (d, from));
++                let merged = Arc::new(Block::Table(self.table([a, o, t], &inside, d)));
++                for p in inside {
++                    self.set_moved(p, d, at);
++                }
++                b.out.push([bo, bt].into_iter().find(|x| same_block(x, &merged)).cloned().unwrap_or(merged));
++                Some((at, 0, 0))
++            }
++            _ => None,
++        }
++    }
++
++    /// An item only one side has.
++    fn added(&mut self, b: &mut Builder, item: Token, here: &[usize], (d, from, to, slot): (usize, usize, &Tokens, Slot)) -> Went {
++        match item {
++            Token::Char(c, p, o) => {
++                let props = b.props([p, p, p]);
++                b.char(c, props, o.cloned())
++            }
++            Token::Mark(block, p) => b.mark(mark_of(p), &[block]),
++            Token::Table(block, _) => {
++                b.flush(None);
++                let at = b.out.len();
++                for p in self.in_table(to, slot, here, (d, from)) {
++                    self.set_moved(p, d, at);
++                }
++                b.out.push(block.clone());
++                Some((at, 0, 0))
++            }
++        }
++    }
++
++    /// The places inside our table `slot` stands for.
++    fn in_table(&self, to: &Tokens, slot: Slot, here: &[usize], (d, from): (usize, usize)) -> Vec<usize> {
++        let (Slot::Kept(_, j, _) | Slot::Ours(j)) = slot else { return Vec::new() };
++        let Ok(block) = to.starts.binary_search(&j) else { return Vec::new() };
++        self.among(here, d, from + block..from + block + 1)
++    }
++
++    /// Moves the places in a merged stretch to where the text around them went.
++    fn follow(&mut self, to: &Tokens, went: &[Went], here: &[usize], (d, from): (usize, usize), end: usize) {
++        for p in here {
++            let block = self.index(*p, d);
++            if block & MOVED != 0 {
++                continue;
++            }
++            let Some(place) = self.places.get(*p) else { continue };
++            let start = to.starts.get(block - from).copied().unwrap_or(0);
++            let i = to.at(block - from, place.pos.off);
++            let look = |mut r: &mut dyn Iterator<Item = usize>| (&mut r).find_map(|i| went.get(i).copied().flatten());
++            // A caret stays behind the character it follows; at a paragraph's start, and for an
++            // object, it stays before what it precedes.
++            let before = if place.next { None } else { look(&mut (start..i).rev()).map(|(b, _, end)| (b, end)) };
++            let (b, off) = before
++                .or_else(|| look(&mut (i..went.len())).map(|(b, start, _)| (b, start)))
++                .or_else(|| look(&mut (0..i).rev()).map(|(b, _, end)| (b, end)))
++                .unwrap_or((end, 0));
++            if let Some(place) = self.places.get_mut(*p) {
++                place.pos.path.0.truncate(d + 1);
++                place.pos.off = off;
++            }
++            self.set_moved(*p, d, b);
++        }
++    }
++
++    fn table(&mut self, [a, o, t]: [&Table; 3], here: &[usize], d: usize) -> Table {
++        let near = |x: &Row, y: &Row| 1 + x.cells.iter().zip(&y.cells).filter(|(p, q)| same_blocks(&p.blocks, &q.blocks)).count();
++        let pair = |x: &Table, y: &Table| {
++            align(
++                x.rows.len(),
++                y.rows.len(),
++                |i, j| x.rows.get(i).zip(y.rows.get(j)).is_some_and(|(p, q)| same_row(p, q)),
++                |i, j| x.rows.get(i).zip(y.rows.get(j)).map_or(1, |(p, q)| near(p, q)),
++            )
++        };
++        let mut rows = Vec::with_capacity(o.rows.len());
++        for slot in weave(a.rows.len(), &pair(a, o), o.rows.len(), &pair(a, t), t.rows.len(), None) {
++            match slot {
++                Slot::Kept(i, j, k) => {
++                    let Some(((x, y), z)) = a.rows.get(i).zip(o.rows.get(j)).zip(t.rows.get(k)) else { continue };
++                    let inside = self.among(here, d + 1, j..j + 1);
++                    let hints = self.hints_inside([i, j, k]);
++                    let outer = std::mem::replace(&mut self.hints, hints);
++                    let row = self.row([x, y, z], &inside, d);
++                    self.hints = outer;
++                    self.move_all(&inside, d + 1, rows.len());
++                    rows.push(row);
++                }
++                Slot::Ours(j) => {
++                    let inside = self.among(here, d + 1, j..j + 1);
++                    self.move_all(&inside, d + 1, rows.len());
++                    rows.extend(o.rows.get(j).cloned());
++                }
++                Slot::Theirs(k) => rows.extend(t.rows.get(k).cloned()),
++            }
++        }
++        if rows.is_empty() {
++            rows = t.rows.clone();
++        }
++        Table {
++            props: pick(&a.props, &o.props, &t.props),
++            grid: if o.grid == a.grid { t.grid.clone() } else { o.grid.clone() },
++            rows,
++            controls: pick(&a.controls, &o.controls, &t.controls),
++        }
++    }
++
++    fn row(&mut self, [a, o, t]: [&Row; 3], here: &[usize], d: usize) -> Row {
++        let pair = |x: &Row, y: &Row| {
++            align(
++                x.cells.len(),
++                y.cells.len(),
++                |i, j| x.cells.get(i).zip(y.cells.get(j)).is_some_and(|(p, q)| same_cell(p, q)),
++                |i, j| x.cells.get(i).zip(y.cells.get(j)).map_or(1, |(p, q)| 1 + usize::from(same_blocks(&p.blocks, &q.blocks))),
++            )
++        };
++        let mut cells = Vec::with_capacity(o.cells.len());
++        for slot in weave(a.cells.len(), &pair(a, o), o.cells.len(), &pair(a, t), t.cells.len(), None) {
++            match slot {
++                Slot::Kept(i, j, k) => {
++                    let Some(((x, y), z)) = a.cells.get(i).zip(o.cells.get(j)).zip(t.cells.get(k)) else { continue };
++                    let inside = self.among(here, d + 2, j..j + 1);
++                    let hints = self.hints_inside([i, j, k]);
++                    let outer = std::mem::replace(&mut self.hints, hints);
++                    let cell = Cell {
++                        props: pick(&x.props, &y.props, &z.props),
++                        blocks: self.blocks([&x.blocks, &y.blocks, &z.blocks], &inside, d + 3),
++                        controls: pick(&x.controls, &y.controls, &z.controls),
++                    };
++                    self.hints = outer;
++                    self.move_all(&inside, d + 2, cells.len());
++                    cells.push(cell);
++                }
++                Slot::Ours(j) => {
++                    let inside = self.among(here, d + 2, j..j + 1);
++                    self.move_all(&inside, d + 2, cells.len());
++                    cells.extend(o.cells.get(j).cloned());
++                }
++                Slot::Theirs(k) => cells.extend(t.cells.get(k).cloned()),
++            }
++        }
++        if cells.is_empty() {
++            cells = t.cells.clone();
++        }
++        Row { props: pick(&a.props, &o.props, &t.props), cells, controls: pick(&a.controls, &o.controls, &t.controls) }
++    }
++
++    fn move_all(&mut self, places: &[usize], d: usize, to: usize) {
++        for p in places {
++            self.set_moved(*p, d, to);
++        }
++    }
++}
++
++/// Marks an index that is the result's already (no document has 2^31 blocks).
++const MOVED: usize = 1 << 31;
+diff --git a/crates/engine/src/collab/patch.rs b/crates/engine/src/collab/patch.rs
+new file mode 100644
+index 0000000..65ea20f
+--- /dev/null
++++ b/crates/engine/src/collab/patch.rs
+@@ -0,0 +1,297 @@
++//! One change to the shared document, exactly: made from the document it changes and the document
++//! it makes, and put on another copy of the first to get the second.
++
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++use wordcraft_doc::{Block, Blocks, Document, Numbering, Part, StyleSheet};
++
++use super::diff::matches;
++use super::json::{self, Change};
++use super::merge::{same_block, same_blocks};
++
++/// Most differing blocks compared one by one; past it the whole stretch travels.
++const CAP: usize = 1_000;
++
++/// The bytes of a picture or a kept file, by content: they travel apart from the changes that
++/// use them.
++pub type Digest = String;
++
++/// The [`Digest`] of `bytes`: their length and two FNV-1a sums. The people in a room trust each
++/// other with the document, so it needn't withstand one of them forging it.
++pub fn digest(bytes: &[u8]) -> Digest {
++    let sum = |seed: u64| bytes.iter().fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
++    format!("{:x}-{:016x}{:016x}", bytes.len(), sum(0xcbf2_9ce4_8422_2325), sum(0x6c62_272e_07bb_0142))
++}
++
++/// Consecutive blocks replaced.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++struct Hunk {
++    at: usize,
++    del: usize,
++    /// What the replaced blocks read ([`reads`]): a copy that differs says so instead of parting
++    /// ways.
++    sum: String,
++    /// One change per replaced block, when as many came as went…
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    each: Vec<Option<Change>>,
++    /// …else the new blocks.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    new: Vec<Value>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++struct Story {
++    /// Blocks before the change.
++    len: usize,
++    hunks: Vec<Hunk>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++enum PartChange {
++    New(Value),
++    Gone,
++    /// Its kind and body (all but the blocks), when they changed, and its blocks.
++    Changed(Option<Value>, Option<Story>),
++}
++
++/// See the module docs.
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(default)]
++pub struct Patch {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    body: Option<Story>,
++    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
++    parts: BTreeMap<String, PartChange>,
++    /// Everything that isn't a story, a picture or a kept file.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    rest: Option<Change>,
++    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
++    pub media: BTreeMap<String, Option<Digest>>,
++    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
++    pub kept_files: BTreeMap<String, Option<Digest>>,
++}
++
++/// A sum of what blocks read.
++fn reads(blocks: &[Arc<Block>]) -> String {
++    fn text(blocks: &[Arc<Block>], out: &mut String) {
++        for b in blocks {
++            match &**b {
++                Block::Para(p) => {
++                    out.push_str(&p.text);
++                    out.push('\n');
++                }
++                Block::Table(t) => {
++                    for r in &t.rows {
++                        out.push('\u{1e}');
++                        for c in &r.cells {
++                            out.push('\u{1f}');
++                            text(&c.blocks, out);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    let mut all = String::new();
++    text(blocks, &mut all);
++    digest(all.as_bytes())
++}
++
++fn story(old: &Blocks, new: &Blocks) -> Option<Story> {
++    let same = matches(old.len(), new.len(), CAP, |i, j| old.get(i).zip(new.get(j)).is_some_and(|(a, b)| same_block(a, b))).unwrap_or_default();
++    let mut hunks = Vec::new();
++    let (mut i, mut j) = (0, 0);
++    for (x, y) in same.into_iter().chain(std::iter::once((old.len(), new.len()))) {
++        let (went, came) = (old.get(i..x).unwrap_or_default(), new.get(j..y).unwrap_or_default());
++        if !went.is_empty() || !came.is_empty() {
++            let value = |b: &Arc<Block>| serde_json::to_value(&**b).unwrap_or(Value::Null);
++            let (mut each, mut whole) = (Vec::new(), Vec::new());
++            if went.len() == came.len() {
++                each = went.iter().zip(came).map(|(a, b)| json::diff(&value(a), &value(b))).collect();
++            } else {
++                whole = came.iter().map(value).collect();
++            }
++            hunks.push(Hunk { at: i, del: went.len(), sum: reads(went), each, new: whole });
++        }
++        (i, j) = (x + 1, y + 1);
++    }
++    (!hunks.is_empty()).then_some(Story { len: old.len(), hunks })
++}
++
++impl Story {
++    fn apply(&self, blocks: &mut Blocks) -> Option<()> {
++        if blocks.len() != self.len {
++            return None;
++        }
++        // From the end, so the places before stay where they are.
++        for h in self.hunks.iter().rev() {
++            let range = h.at..h.at.checked_add(h.del)?;
++            let went = blocks.get(range.clone())?;
++            if reads(went) != h.sum {
++                return None;
++            }
++            let block = |v: Value| serde_json::from_value::<Block>(v).ok().map(Arc::new);
++            let new: Blocks = if h.each.is_empty() {
++                h.new.iter().cloned().map(block).collect::<Option<_>>()?
++            } else {
++                if h.each.len() != went.len() {
++                    return None;
++                }
++                went.iter()
++                    .zip(&h.each)
++                    .map(|(b, c)| match c {
++                        None => Some(b.clone()),
++                        Some(c) => {
++                            let mut v = serde_json::to_value(&**b).ok()?;
++                            json::apply(&mut v, c)?;
++                            block(v)
++                        }
++                    })
++                    .collect::<Option<_>>()?
++            };
++            blocks.splice(range, new);
++        }
++        Some(())
++    }
++}
++
++/// `d` without its pictures and kept files, and what only its own copy holds.
++pub(super) fn without_files(d: &Document) -> Document {
++    let mut out = d.clone();
++    out.media.clear();
++    out.passthrough.clear();
++    out.kept.clear();
++    out
++}
++
++/// `d` without its stories, pictures and kept files, and, unless asked for, its styles and lists
++/// (large, and seldom changed).
++fn rest_of(d: &Document, styles: bool, numbering: bool) -> Document {
++    let mut out = without_files(d);
++    out.body.clear();
++    out.parts.clear();
++    if !styles {
++        out.styles = Arc::new(StyleSheet { styles: Vec::new(), ..StyleSheet::clone(&d.styles) });
++    }
++    if !numbering {
++        out.numbering = Arc::new(Numbering::default());
++    }
++    out
++}
++
++fn rest(old: &Document, new: &Document) -> Option<Change> {
++    let styles = !Arc::ptr_eq(&old.styles, &new.styles) && old.styles != new.styles;
++    let numbering = !Arc::ptr_eq(&old.numbering, &new.numbering) && old.numbering != new.numbering;
++    let (a, b) = (rest_of(old, styles, numbering), rest_of(new, styles, numbering));
++    if a == b {
++        return None;
++    }
++    json::diff(&serde_json::to_value(a).ok()?, &serde_json::to_value(b).ok()?)
++}
++
++fn apply_rest(d: &mut Document, change: &Change) -> Option<()> {
++    let touches = |key: &str| matches!(change, Change::Members(set, _) if set.contains_key(key));
++    let (styles, numbering) = (touches("styles"), touches("numbering"));
++    let mut v = serde_json::to_value(rest_of(d, styles, numbering)).ok()?;
++    json::apply(&mut v, change)?;
++    let mut new: Document = serde_json::from_value(v).ok()?;
++    new.body = std::mem::take(&mut d.body);
++    new.parts = std::mem::take(&mut d.parts);
++    new.media = std::mem::take(&mut d.media);
++    new.passthrough = std::mem::take(&mut d.passthrough);
++    new.kept = std::mem::take(&mut d.kept);
++    new.missing_pictures = std::mem::take(&mut d.missing_pictures);
++    if !styles {
++        new.styles = d.styles.clone();
++    }
++    if !numbering {
++        new.numbering = d.numbering.clone();
++    }
++    *d = new;
++    Some(())
++}
++
++type Files = BTreeMap<String, Arc<Vec<u8>>>;
++
++fn files(old: &Files, new: &Files, digest_of: &mut dyn FnMut(&Arc<Vec<u8>>) -> Digest) -> BTreeMap<String, Option<Digest>> {
++    let mut out: BTreeMap<_, _> =
++        new.iter().filter(|(k, v)| old.get(*k).is_none_or(|o| !Arc::ptr_eq(o, v) && o != *v)).map(|(k, v)| (k.clone(), Some(digest_of(v)))).collect();
++    out.extend(old.keys().filter(|k| !new.contains_key(*k)).map(|k| (k.clone(), None)));
++    out
++}
++
++impl Patch {
++    /// What turns `old` into `new`; `None` when nothing does.
++    pub fn diff(old: &Document, new: &Document, digest_of: &mut dyn FnMut(&Arc<Vec<u8>>) -> Digest) -> Option<Patch> {
++        let mut parts = BTreeMap::new();
++        for (id, p) in &new.parts {
++            let change = match old.parts.get(id) {
++                None => PartChange::New(serde_json::to_value(p).unwrap_or(Value::Null)),
++                Some(o) => {
++                    let about = (o.kind != p.kind || o.body != p.body)
++                        .then(|| serde_json::to_value(Part { blocks: Blocks::new(), ..p.clone() }).unwrap_or(Value::Null));
++                    let blocks = if same_blocks(&o.blocks, &p.blocks) { None } else { story(&o.blocks, &p.blocks) };
++                    if about.is_none() && blocks.is_none() {
++                        continue;
++                    }
++                    PartChange::Changed(about, blocks)
++                }
++            };
++            parts.insert(id.to_string(), change);
++        }
++        parts.extend(old.parts.keys().filter(|id| !new.parts.contains_key(id)).map(|id| (id.to_string(), PartChange::Gone)));
++        let out = Patch {
++            body: story(&old.body, &new.body),
++            parts,
++            rest: rest(old, new),
++            media: files(&old.media, &new.media, digest_of),
++            kept_files: files(&old.passthrough, &new.passthrough, digest_of),
++        };
++        (out != Patch::default()).then_some(out)
++    }
++
++    /// `old` with this change; `None` when `old` isn't the document it was made from. Pictures and
++    /// kept files whose bytes `file` doesn't have (yet) are left out.
++    pub fn apply(&self, old: &Document, file: &dyn Fn(&Digest) -> Option<Arc<Vec<u8>>>) -> Option<Document> {
++        let mut d = old.clone();
++        if let Some(body) = &self.body {
++            body.apply(&mut d.body)?;
++        }
++        for (id, change) in &self.parts {
++            let id: u32 = id.parse().ok()?;
++            match change {
++                PartChange::Gone => {
++                    d.parts.remove(&id);
++                }
++                PartChange::New(v) => {
++                    d.parts.insert(id, serde_json::from_value(v.clone()).ok()?);
++                }
++                PartChange::Changed(about, blocks) => {
++                    let part = d.parts.get_mut(&id)?;
++                    if let Some(v) = about {
++                        let new: Part = serde_json::from_value(v.clone()).ok()?;
++                        (part.kind, part.body) = (new.kind, new.body);
++                    }
++                    if let Some(s) = blocks {
++                        s.apply(&mut part.blocks)?;
++                    }
++                }
++            }
++        }
++        if let Some(change) = &self.rest {
++            apply_rest(&mut d, change)?;
++        }
++        for (list, changes) in [(&mut d.media, &self.media), (&mut d.passthrough, &self.kept_files)] {
++            for (k, v) in changes {
++                list.remove(k);
++                if let Some(bytes) = v.as_ref().and_then(file) {
++                    list.insert(k.clone(), bytes);
++                }
++            }
++        }
++        Some(d)
++    }
++}
+diff --git a/crates/engine/src/collab/room.rs b/crates/engine/src/collab/room.rs
+new file mode 100644
+index 0000000..0e6556b
+--- /dev/null
++++ b/crates/engine/src/collab/room.rs
+@@ -0,0 +1,672 @@
++//! The shared document as the room agrees on it, for one person.
++//!
++//! The editors hub gives every message a number and sends it to everybody in that order. A change
++//! ([`Message::Change`]) names the change it was made on top of; it counts only if that is still
++//! the latest one that counts. Everybody decides that from the same messages in the same order,
++//! so everybody holds the same [`Room::base`], exactly. Someone whose change came second merges
++//! what they have onto the new base ([`Room::take_rebase`], [`super::merge()`]) and sends it again;
++//! the others leave them the next turn.
++//!
++//! Word files have no lasting ids for paragraphs, notes or lists, and a file read back isn't
++//! number for number the document that was saved. So whoever joins people already there asks them
++//! for the document as it is ([`Message::Ask`]), and starts from the answer. The same goes for
++//! anyone who finds their copy differs.
++//!
++//! Pictures travel by themselves ([`Message::File`]) ahead of the change that uses them, once
++//! each; someone who joined later asks for one they lack ([`Message::Need`]).
++
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::sync::Arc;
++
++use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD;
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++use wordcraft_doc::{Document, Pos};
++
++use super::patch::{Digest, Patch, digest, without_files};
++
++/// Most characters one message to the hub holds (it takes 256 KiB).
++pub const MAX_PAYLOAD: usize = 180 * 1024;
++/// Messages longer than this are packed.
++const PACK_OVER: usize = 2 * 1024;
++/// Most bytes a message unpacks to.
++const MAX_UNPACKED: usize = 512 << 20;
++/// Seconds between two shares of this person's changes.
++pub const SHARE_EVERY: f64 = 0.3;
++/// Seconds each further person waits before answering a question nobody else has answered.
++const ANSWER_AFTER: f64 = 2.0;
++/// Seconds without an answer after which someone who asked for the document goes on with the file
++/// they opened.
++const GIVE_UP_AFTER: f64 = 8.0;
++/// Seconds others hold their changes back while a large one is on its way in pieces.
++const HOLD_FOR: f64 = 15.0;
++/// Seconds the others leave to someone whose change came second. On a slow line it would keep
++/// coming second to people who type without a pause.
++const TURN_FOR: f64 = 2.0;
++/// Most messages with pieces missing kept at once.
++const MAX_PARTIAL: usize = 64;
++
++/// What people in a room send each other.
++#[derive(Clone, Debug, Serialize, Deserialize)]
++#[serde(tag = "t")]
++pub enum Message {
++    /// A change made on top of change number `on`.
++    #[serde(rename = "change")]
++    Change {
++        on: u64,
++        patch: Patch,
++        /// The caret of whoever made it.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        caret: Option<Pos>,
++    },
++    /// Send me the document as it is after every message before this one.
++    #[serde(rename = "ask")]
++    Ask {},
++    /// The answer to the [`Message::Ask`] numbered `at`: the document, the last change it holds,
++    /// and its pictures and kept files by [`Digest`].
++    #[serde(rename = "document")]
++    Document { at: u64, last: u64, doc: Value, media: BTreeMap<String, Digest>, kept_files: BTreeMap<String, Digest> },
++    /// Send me these bytes.
++    #[serde(rename = "need")]
++    Need { file: Digest },
++    #[serde(rename = "file")]
++    File { file: Digest, bytes: String },
++}
++
++impl Message {
++    fn kind(&self) -> char {
++        match self {
++            Message::Change { .. } => 'c',
++            Message::Document { .. } => 'd',
++            Message::File { .. } => 'f',
++            Message::Ask { .. } | Message::Need { .. } => 'q',
++        }
++    }
++
++    /// The payloads this message goes out as: `<kind><id> <piece> <pieces> <text>`, the text plain
++    /// JSON or, packed, `z` and base64.
++    fn encode(&self, id: &str) -> Vec<String> {
++        let json = serde_json::to_string(self).unwrap_or_default();
++        let text =
++            if json.len() > PACK_OVER { format!("z{}", STANDARD.encode(miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 6))) } else { json };
++        let mut pieces: Vec<&str> = Vec::new();
++        let mut left = text.as_str();
++        while left.len() > MAX_PAYLOAD {
++            // Only base64 is ever this long, so any byte is a character's start.
++            let (piece, rest) = left.split_at_checked(MAX_PAYLOAD).unwrap_or((left, ""));
++            pieces.push(piece);
++            left = rest;
++        }
++        pieces.push(left);
++        let n = pieces.len();
++        pieces.iter().enumerate().map(|(i, p)| format!("{}{id} {i} {n} {p}", self.kind())).collect()
++    }
++
++    fn decode(text: &str) -> Option<Message> {
++        match text.strip_prefix('z') {
++            None => serde_json::from_str(text).ok(),
++            Some(packed) => {
++                let bytes = STANDARD.decode(packed).ok()?;
++                let json = miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes, MAX_UNPACKED).ok()?;
++                serde_json::from_slice(&json).ok()
++            }
++        }
++    }
++}
++
++struct Partial {
++    pieces: Vec<Option<String>>,
++}
++
++/// This person's change on its way to being numbered.
++struct Sent {
++    id: String,
++    /// The document as it is with the change, and the caret in it.
++    doc: Document,
++    caret: Pos,
++}
++
++/// A change waiting for the document it goes on.
++struct Logged {
++    seq: u64,
++    id: String,
++    on: u64,
++    patch: Patch,
++    caret: Option<Pos>,
++}
++
++/// What [`crate::Session::live_rebase`] needs besides the new base.
++pub struct Rebase {
++    /// The base this person's document was made from.
++    pub old: Document,
++    /// The other's caret in the new base, when it is one change on.
++    pub theirs: Option<Pos>,
++    /// The end of what this person typed last, in `old`.
++    pub typed_to: Option<Pos>,
++}
++
++/// An answer this person owes unless someone else gives it first.
++enum Owed {
++    /// To the question numbered `at`, asked by `by`.
++    Document { at: u64, by: String, last: u64, doc: Box<Document> },
++    File(Digest),
++}
++
++enum Phase {
++    /// Waiting for the document from the others. `asked`: the id of the question, and its number
++    /// once it has one.
++    Joining {
++        asked: (String, Option<u64>),
++        since: f64,
++        log: Vec<Logged>,
++    },
++    /// Catching up with a room that holds changes made before this person came, on their own.
++    CatchingUp {
++        from: u64,
++        until: u64,
++        log: Vec<Logged>,
++    },
++    Live,
++}
++
++/// See the module docs.
++pub struct Room {
++    /// This person, as their messages' ids start.
++    me: String,
++    sent_so_far: u64,
++    phase: Phase,
++    base: Document,
++    /// The change `base` is after.
++    last: u64,
++    /// What this person's document was last merged onto; differs from `base` until
++    /// [`Room::take_rebase`]. Never set while `sent` is: a change that came second is dropped as
++    /// the base moves on, so nothing of this person's is ever merged in twice.
++    merged: Option<Rebase>,
++    /// The end of what this person typed last that is in the base.
++    typed_to: Option<Pos>,
++    sent: Option<Sent>,
++    shared_at: f64,
++    hold_until: f64,
++    /// Whose change goes next, and until when it is waited for.
++    turn: Option<(String, f64)>,
++    partial: HashMap<String, Partial>,
++    /// Bytes at hand, by content.
++    files: HashMap<Digest, Arc<Vec<u8>>>,
++    /// Digests worked out, by address (the bytes are held, so an address stays theirs).
++    digests: HashMap<*const Vec<u8>, (Arc<Vec<u8>>, Digest)>,
++    /// Files the room has had from this person or another.
++    shared_files: HashSet<Digest>,
++    /// This person's file and need messages the room hasn't numbered yet, by id: one the hub
++    /// refuses is sent again when it is wanted again.
++    on_their_way: HashMap<String, (char, Digest)>,
++    /// Pictures (`true`) and kept files in the document whose bytes aren't here yet.
++    missing: Vec<(bool, String, Digest)>,
++    asked_for: HashSet<Digest>,
++    owed: Vec<(f64, Owed)>,
++    out: Vec<String>,
++    /// Went on without the others' document while they were there ([`Room::on_my_own`]): `last`
++    /// may not be the one they hold. Nothing goes out on top of it; the next change of theirs, or
++    /// of this person's, asks for the document again.
++    unsure: bool,
++}
++
++impl Room {
++    /// A room joined with `doc` on screen, which holds every message through `from`; the room's
++    /// latest is `head`. `ask`: whether people were there before, who have the document.
++    pub fn new(me: &str, doc: &Document, (from, head): (u64, u64), ask: bool, now: f64) -> Room {
++        let mut room = Room {
++            me: me.to_owned(),
++            sent_so_far: 0,
++            phase: if from < head { Phase::CatchingUp { from, until: head, log: Vec::new() } } else { Phase::Live },
++            base: doc.clone(),
++            last: from,
++            merged: None,
++            typed_to: None,
++            sent: None,
++            shared_at: f64::NEG_INFINITY,
++            hold_until: f64::NEG_INFINITY,
++            turn: None,
++            partial: HashMap::new(),
++            files: HashMap::new(),
++            digests: HashMap::new(),
++            shared_files: HashSet::new(),
++            on_their_way: HashMap::new(),
++            missing: Vec::new(),
++            asked_for: HashSet::new(),
++            owed: Vec::new(),
++            out: Vec::new(),
++            unsure: false,
++        };
++        if ask {
++            room.ask(now, Vec::new());
++        }
++        room
++    }
++
++    /// Whether this person's document is the room's yet.
++    pub fn is_live(&self) -> bool {
++        matches!(self.phase, Phase::Live)
++    }
++
++    /// The document as the room agrees on it.
++    pub fn base(&self) -> &Document {
++        &self.base
++    }
++
++    fn send(&mut self, m: &Message) -> String {
++        self.sent_so_far += 1;
++        let id = format!("{}-{}", self.me, self.sent_so_far);
++        self.out.extend(m.encode(&id));
++        id
++    }
++
++    fn ask(&mut self, now: f64, log: Vec<Logged>) {
++        let id = self.send(&Message::Ask {});
++        self.sent = None;
++        self.unsure = false;
++        self.phase = Phase::Joining { asked: (id, None), since: now, log };
++    }
++
++    /// Payloads for the hub, oldest first.
++    pub fn take_out(&mut self) -> Vec<String> {
++        std::mem::take(&mut self.out)
++    }
++
++    /// The hub refused `payload` for good. A change is sent again with what came since; a
++    /// question or an answer isn't: whoever waits for it goes on without.
++    pub fn refused(&mut self, payload: &str) {
++        let id = payload.split(' ').next().and_then(|h| h.get(1..)).unwrap_or_default();
++        if self.sent.as_ref().is_some_and(|s| s.id == id) {
++            self.sent = None;
++        }
++        match self.on_their_way.remove(id) {
++            Some(('f', file)) => {
++                self.shared_files.remove(&file);
++            }
++            Some((_, file)) => {
++                self.asked_for.remove(&file);
++            }
++            None => {}
++        }
++    }
++
++    /// A payload numbered `seq`, in order: the others', and this person's own.
++    pub fn receive(&mut self, seq: u64, payload: &str, now: f64) {
++        let mut head = payload.splitn(4, ' ');
++        let (Some(id), Some(i), Some(n), Some(text)) =
++            (head.next(), head.next().and_then(|s| s.parse::<usize>().ok()), head.next().and_then(|s| s.parse::<usize>().ok()), head.next())
++        else {
++            log::warn!("live editing: message {seq} isn't one of Word's; left out");
++            return;
++        };
++        let Some((kind, id)) = id.split_at_checked(1) else { return };
++        let mine = id.rsplit_once('-').is_some_and(|(by, _)| by == self.me);
++        let whole = if n == 1 { Some(text.to_owned()) } else { self.gather(id, (i, n), text) };
++        let Some(whole) = whole else {
++            if kind == "c" && !mine {
++                self.hold_until = now + HOLD_FOR;
++            } else if kind == "d"
++                && let Phase::Joining { since, .. } = &mut self.phase
++            {
++                *since = now;
++            }
++            return;
++        };
++        if kind == "c" {
++            self.hold_until = f64::NEG_INFINITY;
++        }
++        match Message::decode(&whole) {
++            Some(m) => self.take(seq, id, mine, m, now),
++            None => log::warn!("live editing: message {seq} can't be read; left out"),
++        }
++    }
++
++    fn gather(&mut self, id: &str, (i, n): (usize, usize), text: &str) -> Option<String> {
++        if n > MAX_UNPACKED / MAX_PAYLOAD || i >= n {
++            return None;
++        }
++        if !self.partial.contains_key(id) && self.partial.len() >= MAX_PARTIAL {
++            self.partial.clear();
++        }
++        let p = self.partial.entry(id.to_owned()).or_insert_with(|| Partial { pieces: vec![None; n] });
++        *p.pieces.get_mut(i)? = Some(text.to_owned());
++        if p.pieces.iter().any(Option::is_none) {
++            return None;
++        }
++        self.partial.remove(id).map(|p| p.pieces.into_iter().flatten().collect())
++    }
++
++    fn take(&mut self, seq: u64, id: &str, mine: bool, m: Message, now: f64) {
++        match m {
++            Message::Change { on, patch, caret } => {
++                let change = Logged { seq, id: id.to_owned(), on, patch, caret };
++                match &mut self.phase {
++                    Phase::Live => self.change(change, now),
++                    Phase::Joining { log, .. } | Phase::CatchingUp { log, .. } => log.push(change),
++                }
++            }
++            Message::Ask {} => {
++                if let Phase::Joining { asked, .. } = &mut self.phase
++                    && asked.0 == id
++                {
++                    asked.1 = Some(seq);
++                } else if !mine && self.is_live() {
++                    // Someone who asks again has given up on their last question.
++                    let by = id.rsplit_once('-').map_or("", |(by, _)| by).to_owned();
++                    self.owed.retain(|(_, o)| !matches!(o, Owed::Document { by: b, .. } if *b == by));
++                    self.owed.push((now, Owed::Document { at: seq, by, last: self.last, doc: Box::new(self.base.clone()) }));
++                }
++            }
++            Message::Document { at, last, doc, media, kept_files } => {
++                self.owed.retain(|(_, o)| !matches!(o, Owed::Document { at: a, .. } if *a == at));
++                let wanted = matches!(&self.phase, Phase::Joining { asked: (_, Some(n)), .. } if *n == at);
++                if wanted && let Ok(doc) = serde_json::from_value::<Document>(doc) {
++                    self.adopt(at, last, doc, media, kept_files, now);
++                }
++            }
++            Message::Need { file } => {
++                self.on_their_way.remove(id);
++                if !mine && self.has(&file) {
++                    self.owed.push((now, Owed::File(file)));
++                }
++            }
++            Message::File { file, bytes } => {
++                self.on_their_way.remove(id);
++                self.owed.retain(|(_, o)| !matches!(o, Owed::File(f) if *f == file));
++                self.shared_files.insert(file.clone());
++                if !self.files.contains_key(&file)
++                    && let Ok(bytes) = STANDARD.decode(bytes)
++                    && digest(&bytes) == file
++                {
++                    self.files.insert(file, Arc::new(bytes));
++                }
++            }
++        }
++    }
++
++    fn digest_of(&mut self, bytes: &Arc<Vec<u8>>) -> Digest {
++        let (_, d) = self.digests.entry(Arc::as_ptr(bytes)).or_insert_with(|| (bytes.clone(), digest(bytes)));
++        let d = d.clone();
++        self.files.entry(d.clone()).or_insert_with(|| bytes.clone());
++        d
++    }
++
++    /// Whether the bytes `file` are at hand: received, or in the document.
++    fn has(&mut self, file: &Digest) -> bool {
++        if !self.files.contains_key(file) {
++            let all: Vec<_> = self.base.media.values().chain(self.base.passthrough.values()).cloned().collect();
++            for b in all {
++                self.digest_of(&b);
++            }
++        }
++        self.files.contains_key(file)
++    }
++
++    /// The base becomes `new`; `caret` is where its author's caret is in it.
++    fn move_on(&mut self, new: Document, caret: Option<Pos>) {
++        let old = std::mem::replace(&mut self.base, new);
++        match &mut self.merged {
++            // More than one change on, no one caret says where they were made.
++            Some(m) => m.theirs = None,
++            None => self.merged = Some(Rebase { old, theirs: caret, typed_to: self.typed_to.take() }),
++        }
++    }
++
++    /// Where this person's typing in the document, last left at `Rebase::typed_to`, is in the base
++    /// now.
++    pub fn typed_to(&mut self, pos: Option<Pos>) {
++        self.typed_to = pos;
++    }
++
++    fn change(&mut self, Logged { seq, id, on, patch, caret }: Logged, now: f64) {
++        let mine = self.sent.as_ref().is_some_and(|s| s.id == id);
++        let by = id.rsplit_once('-').map_or("", |(by, _)| by);
++        // Made on top of a change this copy doesn't count: it isn't the room's (nobody counts
++        // past the latest). Or this copy went on unsure of the room's last, and the others are
++        // there after all.
++        if on > self.last || (self.unsure && by != self.me) {
++            log::warn!("live editing: change {seq} is on top of {on}, and this copy's last is {}; asking for the document", self.last);
++            self.ask(now, Vec::new());
++            return;
++        }
++        if on != self.last {
++            // Someone else's came first; what it holds goes again on top of that, next.
++            if mine {
++                self.sent = None;
++            }
++            if self.turn.as_ref().is_none_or(|(whose, until)| whose == by || now >= *until) {
++                self.turn = Some((by.to_owned(), now + TURN_FOR));
++                if by == self.me {
++                    self.shared_at = f64::NEG_INFINITY;
++                }
++            }
++            return;
++        }
++        self.turn.take_if(|(whose, _)| whose == by);
++        if let Some(sent) = self.sent.take_if(|_| mine) {
++            self.base = sent.doc;
++            self.typed_to = Some(sent.caret);
++            self.last = seq;
++            return;
++        }
++        let files = &self.files;
++        match patch.apply(&self.base, &|d| files.get(d).cloned()) {
++            Some(new) => {
++                self.look_for(&patch);
++                self.move_on(new, caret);
++                self.last = seq;
++                // This person's own, if one is on its way, has come second.
++                self.sent = None;
++            }
++            None => {
++                log::warn!("live editing: change {seq} doesn't fit this copy; asking for the document");
++                // If nobody answers, go on from here all the same.
++                self.last = seq;
++                self.ask(now, Vec::new());
++            }
++        }
++    }
++
++    /// Notes the files a change brought whose bytes aren't here, and forgets those it replaced.
++    fn look_for(&mut self, patch: &Patch) {
++        for (picture, list) in [(true, &patch.media), (false, &patch.kept_files)] {
++            for (key, file) in list {
++                self.missing.retain(|(p, k, _)| (*p, k) != (picture, key));
++                if let Some(file) = file
++                    && !self.files.contains_key(file)
++                {
++                    self.missing.push((picture, key.clone(), file.clone()));
++                }
++            }
++        }
++    }
++
++    /// The document the others sent becomes the base; this person's own changes to the file they
++    /// opened are merged onto it.
++    fn adopt(&mut self, at: u64, last: u64, mut doc: Document, media: BTreeMap<String, Digest>, kept_files: BTreeMap<String, Digest>, now: f64) {
++        let Phase::Joining { log, .. } = std::mem::replace(&mut self.phase, Phase::Live) else { return };
++        // The file just opened has nearly every picture the room's document has.
++        self.has(&Digest::new());
++        self.missing.clear();
++        for (picture, list) in [(true, media), (false, kept_files)] {
++            for (key, file) in list {
++                match self.files.get(&file) {
++                    Some(b) => {
++                        if picture { &mut doc.media } else { &mut doc.passthrough }.insert(key, b.clone());
++                    }
++                    None => self.missing.push((picture, key, file)),
++                }
++            }
++        }
++        doc.kept = self.base.kept.clone();
++        self.move_on(doc, None);
++        self.last = last;
++        self.replay(log.into_iter().filter(|c| c.seq > at).collect(), now);
++    }
++
++    fn replay(&mut self, log: Vec<Logged>, now: f64) {
++        for change in log {
++            match &mut self.phase {
++                Phase::Joining { log, .. } => log.push(change),
++                _ => self.change(change, now),
++            }
++        }
++    }
++
++    /// Nobody answered, or nobody is there: this person's file and the room's changes since it was
++    /// saved are the document. A change that doesn't fit is one the file holds already.
++    ///
++    /// `last` is exact when a change since the save counted: it was made on top of the last one
++    /// the file holds. Without one, `from` is only a guess (a save can follow a question, an
++    /// answer, or a change that came second); [`Room::tick`] marks the room unsure when people
++    /// who could hold another are there.
++    fn on_my_own(&mut self, from: u64, log: Vec<Logged>) {
++        self.phase = Phase::Live;
++        // The last change the file holds that counted: the ones made since are on top of it, and
++        // those that came second on top of an earlier one.
++        self.last = log.iter().map(|c| c.on).filter(|on| *on <= from).max().unwrap_or(from);
++        for Logged { seq, on, patch, caret, .. } in log {
++            if on != self.last || seq <= from {
++                continue;
++            }
++            let files = &self.files;
++            if let Some(new) = patch.apply(&self.base, &|d| files.get(d).cloned()) {
++                self.look_for(&patch);
++                self.move_on(new, caret);
++            }
++            self.last = seq;
++        }
++    }
++
++    /// Once a frame. `members`: who is in the room, oldest first, by id; `me`: this person's id
++    /// now; `through`: the last message received.
++    pub fn tick(&mut self, members: &[String], me: &str, through: u64, now: f64) {
++        match &mut self.phase {
++            Phase::Joining { since, log, .. } if now - *since > GIVE_UP_AFTER || members.len() < 2 => {
++                let (log, from) = (std::mem::take(log), self.last);
++                self.on_my_own(from, log);
++                self.unsure = true;
++            }
++            Phase::CatchingUp { from, until, log } if through >= *until => {
++                let (log, from) = (std::mem::take(log), *from);
++                self.on_my_own(from, log);
++            }
++            _ => {}
++        }
++        // Alone, there is nobody whose last could differ; whoever comes asks for this one.
++        if members.len() < 2 {
++            self.unsure = false;
++        }
++        if self.is_live() {
++            self.fill();
++        }
++        // The one longest here answers at once, the next a little later, and so on.
++        let turn = members.iter().position(|m| m == me).unwrap_or(members.len()) as f64;
++        let (due, later) = std::mem::take(&mut self.owed).into_iter().partition(|(at, _)| now - at >= turn * ANSWER_AFTER);
++        self.owed = later;
++        let due: Vec<(f64, Owed)> = due;
++        for (_, what) in due {
++            match what {
++                Owed::Document { at, last, doc, .. } => self.answer(at, last, &doc),
++                Owed::File(file) => self.send_file(&file),
++            }
++        }
++    }
++
++    fn answer(&mut self, at: u64, last: u64, doc: &Document) {
++        let mut list = |files: &BTreeMap<String, Arc<Vec<u8>>>, picture: bool| {
++            let mut out: BTreeMap<String, Digest> = files.iter().map(|(k, v)| (k.clone(), self.digest_of(v))).collect();
++            out.extend(self.missing.iter().filter(|(p, ..)| *p == picture).map(|(_, k, d)| (k.clone(), d.clone())));
++            out
++        };
++        let (media, kept_files) = (list(&doc.media, true), list(&doc.passthrough, false));
++        match serde_json::to_value(without_files(doc)) {
++            Ok(doc) => {
++                self.send(&Message::Document { at, last, doc, media, kept_files });
++            }
++            Err(e) => log::warn!("live editing: the document can't be sent: {e}"),
++        }
++    }
++
++    fn send_file(&mut self, file: &Digest) {
++        if let Some(bytes) = self.files.get(file).cloned() {
++            self.shared_files.insert(file.clone());
++            let id = self.send(&Message::File { file: file.clone(), bytes: STANDARD.encode(&*bytes) });
++            self.on_their_way.insert(id, ('f', file.clone()));
++        }
++    }
++
++    /// Puts files that arrived where they belong and asks for those that didn't.
++    fn fill(&mut self) {
++        // Not while a change of this person's is on its way: it was made without them.
++        if self.missing.is_empty() || self.sent.is_some() {
++            return;
++        }
++        let missing = std::mem::take(&mut self.missing);
++        let mut base = None;
++        for (picture, key, file) in missing {
++            if let Some(bytes) = self.files.get(&file) {
++                let d = base.get_or_insert_with(|| self.base.clone());
++                if picture { &mut d.media } else { &mut d.passthrough }.insert(key, bytes.clone());
++            } else {
++                if self.asked_for.insert(file.clone()) {
++                    let id = self.send(&Message::Need { file: file.clone() });
++                    self.on_their_way.insert(id, ('q', file.clone()));
++                }
++                self.missing.push((picture, key, file));
++            }
++        }
++        if let Some(new) = base {
++            self.move_on(new, None);
++        }
++    }
++
++    /// When the base moved on without this person's document: what that document was last merged
++    /// onto. The caller merges it onto [`Room::base`].
++    pub fn take_rebase(&mut self) -> Option<Rebase> {
++        self.is_live().then(|| self.merged.take()).flatten()
++    }
++
++    /// Whether this person's changes can go to the room now.
++    pub fn can_share(&self, now: f64) -> bool {
++        self.is_live()
++            && self.sent.is_none()
++            && self.merged.is_none()
++            && now >= self.hold_until
++            && now >= self.shared_at + SHARE_EVERY
++            && self.turn.as_ref().is_none_or(|(whose, until)| *whose == self.me || now >= *until)
++    }
++
++    /// Whether this person's change is on its way.
++    pub fn is_sending(&self) -> bool {
++        self.sent.is_some()
++    }
++
++    /// Sends what changed in `doc`, where the caret is at `caret`, since the base. True when
++    /// something did.
++    pub fn share(&mut self, doc: &Document, caret: &Pos, now: f64) -> bool {
++        let base = self.base.clone();
++        let mut used: Vec<Digest> = Vec::new();
++        let patch = Patch::diff(&base, doc, &mut |b| {
++            let d = self.digest_of(b);
++            used.push(d.clone());
++            d
++        });
++        let Some(patch) = patch else { return false };
++        // On top of a last the others may not hold, it would count only here: find out first.
++        if self.unsure {
++            self.ask(now, Vec::new());
++            return false;
++        }
++        for file in used {
++            if !self.shared_files.contains(&file) {
++                self.send_file(&file);
++            }
++        }
++        let id = self.send(&Message::Change { on: self.last, patch, caret: Some(caret.clone()) });
++        self.sent = Some(Sent { id, doc: doc.clone(), caret: caret.clone() });
++        self.shared_at = now;
++        true
++    }
++}
+diff --git a/crates/engine/src/collab/tests.rs b/crates/engine/src/collab/tests.rs
+new file mode 100644
+index 0000000..dfe35f4
+--- /dev/null
++++ b/crates/engine/src/collab/tests.rs
+@@ -0,0 +1,585 @@
++use serde_json::json;
++use wordcraft_doc::{Block, Document, Paragraph, Pos, StoryRef, para_block};
++
++use super::*;
++use crate::Session;
++
++fn doc(text: &str) -> Document {
++    Document::from_text(text)
++}
++
++fn text(d: &Document) -> String {
++    d.plain_text(StoryRef::Body)
++}
++
++fn merged(a: &str, o: &str, t: &str) -> String {
++    text(&merge(&doc(a), &doc(o), &doc(t), &Hints::default(), &mut []))
++}
++
++#[test]
++fn typing_in_one_paragraph_combines() {
++    assert_eq!(merged("The end", "The very end", "The end!"), "The very end!");
++    assert_eq!(merged("one\ntwo\nthree", "one\nTWO two\nthree", "one\ntwo 2\nthree"), "one\nTWO two 2\nthree");
++}
++
++#[test]
++fn splitting_joining_and_typing_combine() {
++    // We press Enter in the middle while they type at the end.
++    assert_eq!(merged("first second", "first \nsecond", "first second third"), "first \nsecond third");
++    // They join two paragraphs while we type in the second.
++    assert_eq!(merged("ab\ncd", "ab\ncXd", "abcd"), "abcXd");
++    // Both add a paragraph after the same one.
++    assert_eq!(merged("top\nend", "top\nmine\nend", "top\nyours\nend"), "top\nyours\nmine\nend");
++}
++
++#[test]
++fn a_change_all_over_the_document_keeps_what_the_other_typed() {
++    let lines =
++        |word: &str, end: &str| (0..900).map(|i| format!("{word} number {i}{}", if i == 450 { end } else { "" })).collect::<Vec<_>>().join("\n");
++    assert!(merged(&lines("line", ""), &lines("item", ""), &lines("line", " typed")) == lines("item", " typed"));
++    assert!(merged(&lines("line", ""), &lines("line", " typed"), &lines("item", "")) == lines("item", " typed"));
++}
++
++#[test]
++fn a_paragraph_taken_away_keeps_what_the_other_typed_in_it() {
++    assert_eq!(merged("a\nb\nc", "a\nc", "a\nb new\nc"), "a\n new\nc");
++}
++
++#[test]
++fn formatting_and_typing_combine() {
++    let base = doc("plain words here");
++    let mut o = base.clone();
++    if let Block::Para(p) = std::sync::Arc::make_mut(&mut o.body[0]) {
++        *p = Paragraph { runs: vec![run(6, false), run(5, true), run(5, false)], ..p.clone() };
++    }
++    let got = merge(&base, &o, &doc("plain words are here"), &Hints::default(), &mut []);
++    let p = got.body[0].as_para().unwrap();
++    let bold: String = p.run_ranges().filter(|(_, c)| c.bold == Some(true)).map(|(r, _)| p.text[r].to_owned()).collect();
++    assert_eq!((p.text.as_str(), bold.as_str()), ("plain words are here", "words"));
++}
++
++fn run(len: usize, bold: bool) -> wordcraft_doc::Run {
++    wordcraft_doc::Run { len, props: wordcraft_doc::CharProps { bold: bold.then_some(true), ..Default::default() } }
++}
++
++#[test]
++fn the_caret_stays_with_the_text_around_it() {
++    let place = |a: &str, o: &str, t: &str, at: (usize, usize)| {
++        let mut p = [Place::caret(Pos::body(at.0, at.1))];
++        merge(&doc(a), &doc(o), &doc(t), &Hints::default(), &mut p);
++        (p[0].pos.path.last(), p[0].pos.off)
++    };
++    // Text put in before it moves it; text put in at it doesn't.
++    assert_eq!(place("hello", "hello", "oh hello", (0, 3)), (0, 6));
++    assert_eq!(place("hello", "hello", "hello you", (0, 5)), (0, 5));
++    // A paragraph above moves it down, also from the start of its own.
++    assert_eq!(place("a\nb", "a\nb", "a\nnew\nb", (1, 0)), (2, 0));
++    // After what this person typed, though they typed there first.
++    assert_eq!(place("", "me", "you", (0, 2)), (0, 5));
++    // Its paragraph went: the nearest text.
++    assert_eq!(place("a\nbcd\ne", "a\nbcd\ne", "a\ne", (1, 2)), (1, 0));
++}
++
++#[test]
++fn every_field_travels_or_is_left_out_on_purpose() {
++    // A new field of the document: `patch::rest_of` sends it by itself, but `merge::merge_rest`
++    // names each, so add it there.
++    let v = serde_json::to_value(crate::sample::sample_document()).unwrap();
++    let known = [
++        "body",
++        "lastSection",
++        "parts",
++        "styles",
++        "numbering",
++        "comments",
++        "revisions",
++        "settings",
++        "core",
++        "sources",
++        "customProps",
++        "footnoteSeparators",
++        "endnoteSeparators",
++        "media",
++        "passthrough",
++        "glossary",
++        "fitState",
++    ];
++    let new: Vec<_> = v.as_object().unwrap().keys().filter(|k| !known.contains(&k.as_str())).collect();
++    assert!(new.is_empty(), "{new:?}");
++}
++
++/// A pretend hub and the people in the room: every message gets the next number and reaches
++/// everybody, its sender too, in that order.
++struct Hub {
++    log: Vec<String>,
++    people: Vec<Person>,
++    now: f64,
++}
++
++struct Person {
++    id: String,
++    session: Session,
++    room: Room,
++    /// Messages received so far.
++    seen: usize,
++}
++
++impl Hub {
++    fn new(d: &Document, names: &[&str]) -> Hub {
++        let mut hub = Hub { log: Vec::new(), people: Vec::new(), now: 0.0 };
++        for n in names {
++            hub.join(d, n);
++        }
++        hub
++    }
++
++    fn join(&mut self, d: &Document, name: &str) {
++        let session = Session::new(d.clone());
++        let head = self.log.len() as u64;
++        let room = Room::new(name, &session.doc, (head, head), !self.people.is_empty(), self.now);
++        self.people.push(Person { id: name.into(), session, room, seen: self.log.len() });
++    }
++
++    /// One frame for person `i`: up to `take` messages arrive, then what the editor does.
++    fn frame(&mut self, i: usize, take: usize) {
++        let members: Vec<String> = self.people.iter().map(|p| p.id.clone()).collect();
++        let p = &mut self.people[i];
++        for _ in 0..take {
++            let Some(m) = self.log.get(p.seen) else { break };
++            p.seen += 1;
++            p.room.receive(p.seen as u64, m, self.now);
++        }
++        p.room.tick(&members, &p.id, p.seen as u64, self.now);
++        p.session.live_rebase(&mut p.room);
++        if p.room.can_share(self.now) {
++            p.room.share(&p.session.doc, &p.session.sel.focus, self.now);
++        }
++        self.log.extend(p.room.take_out());
++        self.now += 0.05;
++    }
++
++    /// Runs until nobody has anything left to say.
++    fn settle(&mut self) {
++        let mut quiet = 0;
++        for _ in 0..400 {
++            let before = self.log.len();
++            self.now += SHARE_EVERY;
++            for i in 0..self.people.len() {
++                self.frame(i, usize::MAX);
++            }
++            let done = self.people.iter().all(|p| p.seen == self.log.len() && p.room.is_live() && !p.room.is_sending());
++            quiet = if done && before == self.log.len() { quiet + 1 } else { 0 };
++            // Longer than anyone leaves the next turn to someone else.
++            if f64::from(quiet) * SHARE_EVERY > 2.5 {
++                return;
++            }
++        }
++        panic!("the room never comes to rest");
++    }
++
++    fn run(&mut self, i: usize, id: &str, params: serde_json::Value) {
++        self.people[i].session.run(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
++    }
++
++    fn text(&self, i: usize) -> String {
++        text(&self.people[i].session.doc)
++    }
++
++    #[track_caller]
++    fn all_same(&self) {
++        let first = &self.people[0].session.doc;
++        for p in &self.people {
++            assert_same(first, &p.session.doc, &p.id);
++            assert_same(p.room.base(), &p.session.doc, &p.id);
++        }
++    }
++}
++
++#[track_caller]
++fn assert_same(a: &Document, b: &Document, who: &str) {
++    if a != b {
++        let (a, b) = (serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
++        let change = serde_json::to_string(&json::diff(&a, &b)).unwrap();
++        panic!("{who}'s document differs: {}", change.chars().take(1_500).collect::<String>());
++    }
++}
++
++#[test]
++fn two_people_type_at_once_and_undo_takes_back_only_ones_own() {
++    let mut h = Hub::new(&doc("Report\nNotes: \nCosts"), &["ada", "bo"]);
++    h.settle();
++    h.run(0, "caret.set", json!({"pos": Pos::body(1, 7)}));
++    h.run(1, "caret.set", json!({"pos": Pos::body(1, 7)}));
++    for (a, b) in "ada types ".chars().zip("bo writes ".chars()) {
++        h.run(0, "text.insert", json!({"text": a.to_string()}));
++        h.run(1, "text.insert", json!({"text": b.to_string()}));
++        h.frame(0, usize::MAX);
++        h.frame(1, usize::MAX);
++    }
++    h.settle();
++    h.all_same();
++    let line = h.text(0).lines().nth(1).unwrap().to_owned();
++    assert!(line.contains("ada types ") && line.contains("bo writes "), "{line}");
++
++    h.run(0, "edit.undo", json!({}));
++    h.settle();
++    h.all_same();
++    assert_eq!(h.text(1), "Report\nNotes: bo writes \nCosts");
++    h.run(0, "edit.redo", json!({}));
++    h.settle();
++    h.all_same();
++    assert_eq!(h.text(1).lines().nth(1).unwrap(), line);
++}
++
++#[test]
++fn someone_on_a_slow_line_gets_through_while_the_others_keep_typing() {
++    // Messages take half a second each way for Cy, and next to none for Ada and Bo.
++    const LAG: [f64; 3] = [0.01, 0.01, 0.5];
++    let start = doc("ada:\nbo:\ncy:");
++    let names = ["ada", "bo", "cy"].map(String::from);
++    let mut people: Vec<(Session, Room, usize)> =
++        names.iter().map(|n| (Session::new(start.clone()), Room::new(n, &start, (0, 0), false, 0.0), 0)).collect();
++    let mut on_the_way: Vec<(f64, String)> = Vec::new();
++    let mut log: Vec<(f64, String)> = Vec::new();
++    let mut slowest = 0.0_f64;
++    let mut waits: Option<(f64, String)> = None;
++    for tick in 0..1_200 {
++        let now = f64::from(tick) * 0.05;
++        let (there, later) = std::mem::take(&mut on_the_way).into_iter().partition(|(at, _)| *at <= now);
++        on_the_way = later;
++        log.extend::<Vec<(f64, String)>>(there);
++        for (i, (s, room, seen)) in people.iter_mut().enumerate() {
++            while let Some((_, m)) = log.get(*seen).filter(|(at, _)| at + LAG[i] <= now) {
++                *seen += 1;
++                room.receive(*seen as u64, m, now);
++            }
++            room.tick(&names, &names[i], *seen as u64, now);
++            s.live_rebase(room);
++            // Ada and Bo never stop; Cy types a word whenever the last one is through.
++            let word = match i {
++                2 if waits.is_none() => Some(format!("word{tick}x ")),
++                2 => None,
++                _ => (tick % 3 == 0).then(|| "k".to_owned()),
++            };
++            if let Some(word) = word {
++                let end = s.doc.para(StoryRef::Body, &Pos::body(i, 0).path).unwrap().len();
++                s.run("caret.set", &json!({"pos": Pos::body(i, end)})).unwrap();
++                s.run("text.insert", &json!({"text": word})).unwrap();
++                if i == 2 {
++                    waits = Some((now, word));
++                }
++            }
++            if room.can_share(now) {
++                room.share(&s.doc, &s.sel.focus, now);
++            }
++            on_the_way.extend(room.take_out().into_iter().map(|m| (now + LAG[i], m)));
++        }
++        if let Some((since, word)) = &waits {
++            slowest = slowest.max(now - since);
++            if text(&people[0].0.doc).contains(word.as_str()) {
++                waits = None;
++            }
++        }
++    }
++    assert!(slowest < 5.0, "Cy's words take {slowest:.1} s to reach Ada");
++}
++
++#[test]
++fn notes_and_comments_added_at_once_keep_their_own_text() {
++    let mut h = Hub::new(&doc("one word\ntwo words"), &["ada", "bo"]);
++    h.settle();
++    for (i, name) in ["ada", "bo"].into_iter().enumerate() {
++        h.run(i, "caret.set", json!({"pos": Pos::body(i, 3)}));
++        h.run(i, "references.footnote", json!({}));
++        h.run(i, "text.insert", json!({"text": format!("note by {name}")}));
++        h.run(i, "select.range", json!({"anchor": Pos::body(i, 0), "focus": Pos::body(i, 3)}));
++        h.run(i, "review.newComment", json!({"text": format!("comment by {name}")}));
++    }
++    h.settle();
++    h.all_same();
++    let d = &h.people[0].session.doc;
++    let said: Vec<String> = d.parts.values().flat_map(|p| p.blocks.iter()).filter_map(|b| Some(b.as_para()?.plain_text())).collect();
++    for want in ["note by ada", "note by bo", "comment by ada", "comment by bo"] {
++        assert_eq!(said.iter().filter(|s| s.contains(want)).count(), 1, "{want}: {said:?}");
++    }
++    assert_eq!(d.comments.len(), 2);
++}
++
++#[test]
++fn whoever_joins_later_gets_the_document_as_it_is_and_keeps_what_they_typed() {
++    let mut start = doc("Start");
++    start.media.insert("image1.png".into(), std::sync::Arc::new(vec![1, 2, 3]));
++    let mut h = Hub::new(&start, &["ada", "bo"]);
++    h.settle();
++    h.run(0, "text.insert", json!({"text": "Unsaved and "}));
++    let picture = std::sync::Arc::new((0..700_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect::<Vec<u8>>());
++    h.people[1].session.doc.media.insert("image2.png".into(), picture.clone());
++    h.settle();
++    h.all_same();
++    // Cy opens the file as last saved, and types before the others' document is there.
++    h.join(&start, "cy");
++    h.run(2, "caret.set", json!({"pos": Pos::body(0, 5)}));
++    h.run(2, "text.insert", json!({"text": "!"}));
++    h.settle();
++    h.all_same();
++    assert_eq!(h.text(2), "Unsaved and Start!");
++    assert_eq!(h.people[2].session.doc.media.get("image2.png"), Some(&picture), "asked for, and sent");
++    assert!(h.log.iter().all(|m| m.len() <= 200 * 1024), "within what the hub takes");
++}
++
++#[test]
++fn alone_with_changes_nobody_saved_they_are_caught_up_with() {
++    let start = doc("start");
++    let mut h = Hub::new(&start, &["ada"]);
++    for t in ["a", "b", "c"] {
++        h.run(0, "text.insert", json!({"text": t}));
++        h.settle();
++    }
++    let end = h.text(0);
++    let head = h.log.len() as u64;
++    h.people.clear();
++    // The file as it was saved after the first change.
++    let mut room = Room::new("bo", &doc("astart"), (1, head), false, 0.0);
++    let mut s = Session::new(doc("astart"));
++    for (i, m) in h.log.iter().enumerate().skip(1) {
++        room.receive(i as u64 + 1, m, 0.0);
++    }
++    room.tick(&["bo".into()], "bo", head, 0.0);
++    assert!(s.live_rebase(&mut room));
++    assert_eq!(text(&s.doc), end);
++}
++
++#[test]
++fn a_copy_that_differs_asks_for_the_document() {
++    let mut h = Hub::new(&doc("one\ntwo"), &["ada", "bo"]);
++    h.settle();
++    // Bo's copy goes wrong behind the room's back.
++    let mut wrong = h.people[1].session.doc.clone();
++    wrong.body.push(para_block(Paragraph::new()));
++    h.people[1].room = Room::new("bo", &wrong, (h.log.len() as u64, h.log.len() as u64), false, h.now);
++    // Ada's next change says which it goes on top of, as Bo has it.
++    h.people[0].room = Room::new("ada", &h.people[0].session.doc, (h.log.len() as u64, h.log.len() as u64), false, h.now);
++    h.run(0, "text.insert", json!({"text": "x"}));
++    h.settle();
++    assert_same(h.people[0].room.base(), h.people[1].room.base(), "bo");
++}
++
++#[test]
++fn whoever_gives_up_waiting_for_the_document_still_ends_with_the_room() {
++    let mut h = Hub::new(&doc("Start"), &["ada", "bo"]);
++    h.settle();
++    h.run(0, "text.insert", json!({"text": "Saved "}));
++    h.settle();
++    // Dan comes and goes: the last message before the save is an answer, not a change.
++    h.join(&doc("Start"), "dan");
++    h.settle();
++    h.people.pop();
++    let file = h.people[0].session.doc.clone();
++    // Cy opens the file as saved now, and the others don't answer in time.
++    h.join(&file, "cy");
++    for _ in 0..100 {
++        h.now += 0.1;
++        h.frame(2, usize::MAX);
++    }
++    assert!(h.people[2].room.is_live(), "went on with the file");
++    h.run(2, "text.insert", json!({"text": "cy "}));
++    h.run(0, "text.insert", json!({"text": "ada "}));
++    h.settle();
++    h.all_same();
++    let t = h.text(1);
++    assert!(t.contains("cy ") && t.contains("ada ") && t.contains("Saved ") && t.contains("Start"), "{t}");
++    // And the room goes on as one.
++    h.run(1, "text.insert", json!({"text": "bo "}));
++    h.run(2, "text.insert", json!({"text": "more "}));
++    h.settle();
++    h.all_same();
++    assert!(h.text(0).contains("bo ") && h.text(0).contains("more "), "{}", h.text(0));
++}
++
++#[test]
++fn a_change_on_top_of_one_this_copy_never_counted_asks_for_the_document() {
++    let mut h = Hub::new(&doc("one"), &["ada", "bo"]);
++    h.settle();
++    h.run(0, "text.insert", json!({"text": "w"}));
++    h.settle();
++    // Bo's last falls behind the room's behind its back.
++    h.people[1].room = Room::new("bo", &h.people[1].session.doc, (0, 0), false, h.now);
++    h.run(0, "text.insert", json!({"text": "x"}));
++    h.settle();
++    h.all_same();
++}
++
++#[test]
++fn a_picture_the_hub_refused_goes_again() {
++    let start = doc("Start");
++    let mut room = Room::new("ada", &start, (0, 0), false, 0.0);
++    let mut d = start.clone();
++    d.media.insert("image1.png".into(), std::sync::Arc::new(vec![9; 10]));
++    assert!(room.share(&d, &Pos::body(0, 0), 0.0));
++    for m in room.take_out() {
++        room.refused(&m);
++    }
++    assert!(!room.is_sending());
++    d.body.push(para_block(Paragraph::new()));
++    assert!(room.share(&d, &Pos::body(0, 0), 1.0));
++    assert!(room.take_out().iter().any(|m| m.starts_with('f')), "the picture goes with the change again");
++}
++
++/// A small random number generator, the same every time.
++struct Dice(u64);
++
++impl Dice {
++    fn roll(&mut self, n: usize) -> usize {
++        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
++        ((self.0 >> 33) as usize) % n.max(1)
++    }
++}
++
++fn anywhere(s: &Session, dice: &mut Dice) -> Pos {
++    let all = s.doc.para_paths(StoryRef::Body);
++    let path = all[dice.roll(all.len())].clone();
++    let len = s.doc.para(StoryRef::Body, &path).map_or(0, |p| p.len());
++    s.doc.clamp(&Pos { story: StoryRef::Body, path, off: dice.roll(len + 1) })
++}
++
++/// Something someone might do. Commands that can't run where the caret is change nothing.
++fn act(s: &mut Session, dice: &mut Dice, word: &str) {
++    let (a, b) = (anywhere(s, dice), anywhere(s, dice));
++    let mut run = |id: &str, p: serde_json::Value| match s.run(id, &p) {
++        Err(crate::CmdError::Unknown(_)) => panic!("no command {id}"),
++        ran => ran.is_ok(),
++    };
++    match dice.roll(24) {
++        0..=7 => {
++            run("caret.set", json!({"pos": a}));
++            run("text.insert", json!({"text": word}));
++        }
++        8 | 9 => {
++            run("caret.set", json!({"pos": a}));
++            run("text.newParagraph", json!({}));
++        }
++        10 | 11 => {
++            run("caret.set", json!({"pos": a}));
++            run("text.backspace", json!({}));
++        }
++        12 => {
++            run("select.range", json!({"anchor": a, "focus": b}));
++            run("text.delete", json!({}));
++        }
++        13 | 14 => {
++            run("select.range", json!({"anchor": a, "focus": b}));
++            run(["format.bold", "format.italic"][dice.roll(2)], json!({}));
++        }
++        15 => {
++            run("caret.set", json!({"pos": a}));
++            let style = ["Heading1", "Normal"][dice.roll(2)];
++            run("para.style", json!({"style": style}));
++        }
++        16 => {
++            run("caret.set", json!({"pos": a}));
++            run("insert.table", json!({"rows": 2, "cols": 2}));
++        }
++        17 => {
++            run("caret.set", json!({"pos": a}));
++            run(
++                ["table.insertRowBelow", "table.deleteRow", "table.insertColumnRight", "table.deleteColumn", "table.deleteTable"][dice.roll(5)],
++                json!({}),
++            );
++        }
++        18 => {
++            run("caret.set", json!({"pos": a}));
++            run("references.footnote", json!({}));
++            run("text.insert", json!({"text": word}));
++        }
++        19 => {
++            run("select.range", json!({"anchor": a, "focus": b}));
++            run("review.newComment", json!({"text": word}));
++        }
++        20 => {
++            run("caret.set", json!({"pos": a}));
++            run(["para.bullets", "para.numbering"][dice.roll(2)], json!({}));
++        }
++        21 => {
++            run("review.trackChanges", json!({}));
++        }
++        22 => {
++            run("edit.undo", json!({}));
++        }
++        _ => {
++            run("edit.redo", json!({}));
++        }
++    }
++}
++
++fn random_room(seed: u64, steps: usize) {
++    let mut dice = Dice(seed);
++    let start = doc("The first paragraph.\nA second one, a little longer.\n\nThe last.");
++    let mut h = Hub::new(&start, &["ada", "bo"]);
++    for step in 0..steps {
++        if step == steps / 2 {
++            h.join(&start, "cy");
++        }
++        let i = dice.roll(h.people.len());
++        if dice.roll(3) > 0 {
++            let word = format!("w{step} ");
++            act(&mut h.people[i].session, &mut dice, &word);
++        }
++        let take = dice.roll(4);
++        h.frame(i, take);
++    }
++    h.settle();
++    h.all_same();
++    // Undoing everything leaves a sound document, the same for all.
++    while h.people[0].session.undo() {}
++    h.settle();
++    h.all_same();
++}
++
++#[test]
++fn three_people_doing_anything_end_with_the_same_document() {
++    let rooms: u64 = std::env::var("EASI_COLLAB_ROOMS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
++    let from: u64 = std::env::var("EASI_COLLAB_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
++    std::thread::scope(|sc| {
++        for t in 0..8 {
++            sc.spawn(move || {
++                for seed in (from..from + rooms).filter(|s| s % 8 == t) {
++                    let ran = std::panic::catch_unwind(|| random_room(seed, 60));
++                    assert!(ran.is_ok(), "seed {seed}");
++                }
++            });
++        }
++    });
++}
++
++/// Nothing anyone types is lost while nobody deletes.
++#[test]
++fn every_word_typed_is_there_once() {
++    for seed in 0..40 {
++        let mut dice = Dice(seed);
++        let mut h = Hub::new(&doc("one paragraph for everyone\nand another"), &["ada", "bo", "cy"]);
++        h.settle();
++        let mut words = Vec::new();
++        for step in 0..45 {
++            let i = dice.roll(3);
++            let word = format!("w{step}x ");
++            let at = anywhere(&h.people[i].session, &mut dice);
++            // Between words only: one typed inside another leaves that in two halves.
++            let p = h.people[i].session.doc.para_at(&at).unwrap();
++            if at.off == 0 || p.text[..at.off].ends_with(' ') {
++                h.run(i, "caret.set", json!({"pos": at}));
++                h.run(i, "text.insert", json!({"text": word}));
++                if dice.roll(5) == 0 {
++                    h.run(i, "text.newParagraph", json!({}));
++                }
++                words.push(word);
++            }
++            h.frame(i, dice.roll(3));
++        }
++        h.settle();
++        h.all_same();
++        let end = h.text(0);
++        for w in words {
++            assert_eq!(end.matches(&w).count(), 1, "seed {seed}: {w} in {end}");
++        }
++    }
++}
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 88358e7..f60e573 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -8,6 +8,8 @@
+ 
+ pub mod catalog;
+ pub mod cmd;
++// EASI: live editing (EASW-647).
++pub mod collab;
+ pub(crate) mod doc_state;
+ pub mod file_access;
+ pub(crate) mod ime;
+diff --git a/crates/engine/src/session.rs b/crates/engine/src/session.rs
+index d72beb9..12543fe 100644
+--- a/crates/engine/src/session.rs
++++ b/crates/engine/src/session.rs
+@@ -19,6 +19,7 @@ mod history;
+ mod ime;
+ mod layout;
+ mod lifecycle;
++mod live;
+ mod query;
+ mod run;
+ mod snapshot;
+diff --git a/crates/engine/src/session/live.rs b/crates/engine/src/session/live.rs
+new file mode 100644
+index 0000000..e7b26fb
+--- /dev/null
++++ b/crates/engine/src/session/live.rs
+@@ -0,0 +1,137 @@
++//! EASI live editing (EASW-647): others' changes in the open document.
++
++use super::doc_state::{ColumnBlock, Selection, TypedWord, Undo};
++use super::{Arc, Document, Pos, Session};
++use crate::collab::{Hints, Place, Rebase, Room, merge};
++
++/// Places taken out of a selection, a column block… and put back in the same order.
++struct Places(Vec<Place>);
++
++impl Places {
++    fn selection(&mut self, s: &Selection) {
++        self.0.extend([Place::caret(s.anchor.clone()), Place::caret(s.focus.clone())]);
++    }
++    fn column(&mut self, c: &Option<ColumnBlock>) {
++        let Some(c) = c else { return };
++        self.selection(&c.sel);
++        self.0.extend(c.segments.iter().flat_map(|(a, b)| [Place::caret(a.clone()), Place::caret(b.clone())]));
++        if let Some(cells) = &c.cells {
++            self.0.push(Place::object(Pos { story: cells.story, path: cells.table.clone(), off: 0 }));
++        }
++    }
++}
++
++struct Back(std::vec::IntoIter<Place>);
++
++impl Back {
++    fn pos(&mut self) -> Pos {
++        self.0.next().map(|p| p.pos).unwrap_or_default()
++    }
++    fn selection(&mut self, doc: &Document) -> Selection {
++        Selection { anchor: doc.clamp(&self.pos()), focus: doc.clamp(&self.pos()) }
++    }
++    /// Whole cells stay selected only while their table keeps its shape.
++    fn column(&mut self, c: &mut Option<ColumnBlock>, was: &Document, doc: &Document) {
++        let Some(mut col) = c.take() else { return };
++        col.sel = self.selection(doc);
++        for s in &mut col.segments {
++            *s = (doc.clamp(&self.pos()), doc.clamp(&self.pos()));
++        }
++        let mut keep = true;
++        if let Some(cells) = &mut col.cells {
++            let table = self.pos().path;
++            let shape = |d: &Document, path| d.table(cells.story, path).map(|t| t.rows.iter().map(|r| r.cells.len()).collect::<Vec<_>>());
++            keep = shape(was, &cells.table).is_some_and(|s| Some(s) == shape(doc, &table));
++            cells.table = table;
++        }
++        *c = keep.then_some(col);
++    }
++}
++
++impl Session {
++    /// Takes in what the others changed in the shared document, if anything. True when it did.
++    ///
++    /// This person's document, made from the room's last base, is merged onto its new one, and so
++    /// is every undo and redo step, which leaves undo taking back only this person's own edits.
++    /// The caret and selection stay with the text around them.
++    pub fn live_rebase(&mut self, room: &mut Room) -> bool {
++        let Some(Rebase { old, theirs, typed_to }) = room.take_rebase() else { return false };
++        // Where this person's last typing is in the new base: carried along in a merge with
++        // nothing of theirs in it.
++        let mut typed = typed_to.iter().cloned().map(Place::caret).collect::<Vec<_>>();
++        if !typed.is_empty() {
++            let hints = Hints { theirs: theirs.clone(), ..Hints::default() };
++            merge(&old, &old, room.base(), &hints, &mut typed);
++        }
++        room.typed_to(typed.pop().map(|p| p.pos));
++        let hints = Hints { ours: Some(self.sel.focus.clone()), theirs, typed_to };
++        self.merge_live(&old, room.base(), &hints);
++        true
++    }
++
++    fn merge_live(&mut self, old: &Document, new: &Document, hints: &Hints) {
++        let was = self.doc.clone();
++        let mut places = Places(Vec::new());
++        places.selection(&self.sel);
++        places.column(&self.column);
++        places.0.extend(self.math.iter().map(|m| Place::object(m.at.clone())));
++        places.0.extend(self.also_selected.iter().map(|p| Place::object(p.clone())));
++        places.0.extend(self.edit_marks.iter().map(|p| Place::caret(p.clone())));
++        places.0.extend(self.typing.iter().map(|t| Place::caret(t.at.clone())));
++        if let Some(s) = &self.hf_return {
++            places.selection(s);
++        }
++        if let Some(w) = &self.widened {
++            places.selection(&w.sel);
++            places.selection(&w.ends);
++        }
++        self.doc = merge(old, &was, new, hints, &mut places.0);
++        let mut back = Back(places.0.into_iter());
++        self.sel = back.selection(&self.doc);
++        back.column(&mut self.column, &was, &self.doc);
++        if let Some(m) = self.math.as_mut() {
++            m.at = back.pos();
++        }
++        for p in self.also_selected.iter_mut().chain(&mut self.edit_marks) {
++            *p = back.pos();
++        }
++        if let Some(t) = self.typing.take() {
++            self.typing = moved_word(t, back.pos());
++        }
++        if self.hf_return.is_some() {
++            self.hf_return = Some(back.selection(&self.doc));
++        }
++        if let Some(w) = self.widened.as_mut() {
++            w.sel = back.selection(&self.doc);
++            w.ends = back.selection(&self.doc);
++        }
++
++        for step in self.history.iter_mut().chain(&mut self.redo) {
++            *step = Arc::new(rebased(step, &was, &self.doc));
++        }
++        // Promises about the exact text and caret as they were.
++        self.ime_text_join = None;
++        self.find.results.clear();
++        self.clamp_selection();
++        self.touch();
++    }
++}
++
++/// An undo or redo step with the others' changes (`was` → `now`, in this person's document).
++fn rebased(step: &Undo, was: &Document, now: &Document) -> Undo {
++    let mut places = Places(Vec::new());
++    places.selection(&step.sel);
++    places.column(&step.column);
++    let doc = merge(was, &step.doc, now, &Hints::default(), &mut places.0);
++    let mut back = Back(places.0.into_iter());
++    let sel = back.selection(&doc);
++    let mut column = step.column.clone();
++    back.column(&mut column, &step.doc, &doc);
++    Undo { label: step.label.clone(), doc, sel, pending: step.pending.clone(), column }
++}
++
++/// The word being typed, where the caret that types it went.
++fn moved_word(t: TypedWord, at: Pos) -> Option<TypedWord> {
++    let shift = |x: usize| (x + at.off).checked_sub(t.at.off);
++    Some(TypedWord { start: shift(t.start)?, end: shift(t.end)?, at: at.clone() })
++}
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index df78b73..b903cf8 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -54,6 +54,8 @@ pub mod ink;
+ pub mod keys;
+ pub mod keytips;
+ pub(crate) mod language_packs;
++/// EASI: live editing (EASW-647).
++pub mod live_edit;
+ mod local_time;
+ pub mod md_source;
+ pub mod mini_toolbar;
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+new file mode 100644
+index 0000000..fda77fa
+--- /dev/null
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -0,0 +1,247 @@
++//! EASI live editing (EASW-647): the shared document and the room's messages.
++//!
++//! Once a frame, before the logic pass, [`sync`]:
++//! - hands what the room sent, in its order, to [`Room`], which keeps the document as everybody
++//!   agrees on it;
++//! - merges the others' changes into the document on screen and into every undo and redo step
++//!   ([`wordcraft_engine::Session::live_rebase`]);
++//! - sends what this person changed since, a few times a second.
++//!
++//! While someone drags, composes with an input method, crops a picture or has a control's list
++//! open, what they work on stays as it is: the others' changes wait, and theirs go when they are
++//! done.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++
++use easi_collab::Edit;
++use wordcraft_engine::collab::{Room, SHARE_EVERY};
++use wordcraft_engine::doc::Document;
++
++use crate::WordApp;
++
++#[derive(Default)]
++struct Shared {
++    /// The shared document's id and its room.
++    room: Option<(u64, Room)>,
++    /// This person's messages the room hasn't numbered yet, by the hub's id for them.
++    sent: HashMap<u64, String>,
++    /// The revision of the document when it was last compared with the room's.
++    compared: Option<u64>,
++    /// The document on screen as it was opened, by its id. The room starts from it, so what this
++    /// person changed before the room was there is theirs, to merge and send, not the room's.
++    opened: Option<(u64, Document)>,
++}
++
++thread_local! {
++    static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
++}
++
++/// Whether what this person is doing mustn't be changed under their hands.
++fn busy(app: &WordApp, ctx: &egui::Context) -> bool {
++    !app.canvas.ime_preedit.is_empty() || app.canvas.crop.is_some() || app.controls.popup_open() || ctx.input(|i| i.pointer.any_down())
++}
++
++/// See the module docs. True while something waits to be sent or answered: the app should run
++/// again in [`SHARE_EVERY`].
++pub fn sync(app: &mut WordApp, ctx: &egui::Context) -> bool {
++    let now = ctx.input(|i| i.time);
++    let busy = busy(app, ctx);
++    let waiting = sync_at(app, now, busy);
++    easi_collab::post();
++    if waiting {
++        ctx.request_repaint_after(std::time::Duration::from_secs_f64(SHARE_EVERY));
++    }
++    waiting
++}
++
++fn sync_at(app: &mut WordApp, now: f64, busy: bool) -> bool {
++    SHARED.with(|shared| easi_collab::with(|live| shared.borrow_mut().run(app, live, now, busy)))
++}
++
++impl Shared {
++    fn run(&mut self, app: &mut WordApp, live: &mut easi_collab::Live, now: f64, busy: bool) -> bool {
++        let doc = app.session.document_id();
++        if self.opened.as_ref().is_none_or(|(d, _)| *d != doc) {
++            self.opened = Some((doc, app.session.doc.clone()));
++        }
++        if !live.is_live() {
++            *self = Shared { opened: self.opened.take(), ..Shared::default() };
++            return false;
++        }
++        live.tick(now);
++        // The session's document is the file the host sent. While that one still waits for its
++        // password, the empty document on screen isn't it, and mustn't go to whoever joins.
++        if live.session_doc().is_none() && app.session.path.is_none() {
++            return true;
++        }
++        // Another document is on screen, or this one can't change now: the edits wait.
++        if !live.is_session_doc(doc) || busy || app.session.md_source.is_some() {
++            return true;
++        }
++        let Some(me) = live.me().map(str::to_owned) else { return false };
++        let members: Vec<String> = live.members().iter().map(|m| m.connection_id.clone()).collect();
++        if self.room.as_ref().is_none_or(|(d, _)| *d != doc) {
++            let at = live.joined_range().unwrap_or_default();
++            // Whoever was here first has the document; everyone else asks for it.
++            let ask = members.first() != Some(&me);
++            let opened = self.opened.take().filter(|(d, _)| *d == doc);
++            let room = Room::new(&me, opened.as_ref().map_or(&app.session.doc, |(_, d)| d), at, ask, now);
++            *self = Shared { room: Some((doc, room)), opened, ..Shared::default() };
++        }
++        let Some((_, room)) = &mut self.room else { return false };
++        for edit in live.take_edits() {
++            match edit {
++                Edit::Theirs { seq, payload } => room.receive(seq, &payload, now),
++                Edit::Mine { id, seq } => {
++                    if let Some(payload) = self.sent.remove(&id) {
++                        room.receive(seq, &payload, now);
++                    }
++                }
++                Edit::Dropped { id } => {
++                    if let Some(payload) = self.sent.remove(&id) {
++                        log::warn!("live editing: the room refused message {id}");
++                        room.refused(&payload);
++                        self.compared = None;
++                    }
++                }
++            }
++        }
++        room.tick(&members, &me, live.applied().unwrap_or_default(), now);
++        if app.session.live_rebase(room) {
++            self.compared = None;
++        }
++        let changed = self.compared != Some(app.session.rev());
++        if changed && room.can_share(now) {
++            room.share(&app.session.doc, &app.session.sel.focus, now);
++            self.compared = Some(app.session.rev());
++        }
++        for payload in room.take_out() {
++            if let Some(id) = live.submit(payload.clone()) {
++                self.sent.insert(id, payload);
++            }
++        }
++        !room.is_live() || room.is_sending() || self.compared != Some(app.session.rev())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use easi_collab::{Out, Request};
++    use serde_json::json;
++    use wordcraft_engine::Session;
++    use wordcraft_engine::doc::{Document, StoryRef};
++
++    fn app(text: &str) -> WordApp {
++        let mut a = WordApp::new(Session::new(Document::from_text(text)), crate::Services::default());
++        a.session.path = Some("file.docx".into());
++        a
++    }
++
++    fn submitted() -> Vec<(u64, String)> {
++        easi_collab::with(|live| live.take_outbox())
++            .into_iter()
++            .filter_map(|o| match o {
++                Out::Edits(Request::Submit { id, payload, .. }) => Some((id, payload)),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn hub(event: &str, data: serde_json::Value) {
++        easi_collab::with(|live| live.apply(event, &data));
++    }
++
++    fn joined(me: &str) {
++        hub("joined", json!({ "connectionId": me, "members": [{ "connectionId": me, "joinedAt": 1 }], "seq": 0 }));
++    }
++
++    #[test]
++    fn typing_goes_a_few_times_a_second_and_waits_for_its_number() {
++        let mut a = app("Hello");
++        joined("me");
++        assert!(!sync_at(&mut a, 0.0, false));
++        assert!(submitted().is_empty(), "joining sends nothing");
++        for (i, ch) in "abc".chars().enumerate() {
++            a.run("text.insert", json!({ "text": ch.to_string() })).unwrap();
++            sync_at(&mut a, 1.0 + 0.05 * i as f64, false);
++        }
++        let sent = submitted();
++        assert_eq!(sent.len(), 1, "one change on its way at a time");
++        hub("submitted", json!({ "id": sent[0].0, "seq": 1 }));
++        assert!(sync_at(&mut a, 1.2, false), "the rest waits");
++        assert!(submitted().is_empty());
++        sync_at(&mut a, 2.0, false);
++        let sent = submitted();
++        assert_eq!(sent.len(), 1);
++        assert!(sent[0].1.contains("abcHello"), "{}", sent[0].1);
++        hub("submitted", json!({ "id": sent[0].0, "seq": 2 }));
++        assert!(!sync_at(&mut a, 3.0, false), "nothing left to do");
++        assert!(submitted().is_empty(), "and nothing is sent back");
++    }
++
++    #[test]
++    fn the_empty_document_before_the_file_is_not_the_shared_one() {
++        let mut a = app("");
++        a.session.path = None;
++        joined("me3");
++        sync_at(&mut a, 0.0, false);
++        a.run("text.insert", json!({ "text": "x" })).unwrap();
++        sync_at(&mut a, 1.0, false);
++        assert!(submitted().is_empty());
++        let mut file = app("The file");
++        assert!(!sync_at(&mut file, 2.0, false), "joined with the file");
++        file.run("text.insert", json!({ "text": "y" })).unwrap();
++        sync_at(&mut file, 3.0, false);
++        assert_eq!(submitted().len(), 1);
++    }
++
++    #[test]
++    fn what_was_typed_before_the_room_was_there_is_merged_and_sent() {
++        let mut a = app("Hello");
++        sync_at(&mut a, 0.0, false);
++        // Typed while the connection is made.
++        a.run("text.insert", json!({ "text": "abc" })).unwrap();
++        sync_at(&mut a, 0.5, false);
++        // Someone is there already, and has changed the document since it was saved.
++        hub("joined", json!({ "connectionId": "me4", "members": [{ "connectionId": "you", "joinedAt": 1 }, { "connectionId": "me4", "joinedAt": 2 }], "seq": 0 }));
++        sync_at(&mut a, 1.0, false);
++        let ask = submitted();
++        assert_eq!(ask.len(), 1, "asks for the document");
++        hub("submitted", json!({ "id": ask[0].0, "seq": 1 }));
++        let mut you = Room::new("you", &Document::from_text("Oh Hello"), (0, 0), false, 0.0);
++        you.receive(1, &ask[0].1, 1.0);
++        you.tick(&["you".into(), "me4".into()], "you", 1, 1.0);
++        for (i, payload) in you.take_out().into_iter().enumerate() {
++            hub("ops", json!({ "seq": 2 + i, "connectionId": "you", "payload": payload }));
++        }
++        sync_at(&mut a, 1.5, false);
++        sync_at(&mut a, 2.0, false);
++        let text = a.session.doc.plain_text(StoryRef::Body);
++        assert!(text.contains("abc") && text.contains("Oh "), "{text}");
++        let sent = submitted();
++        assert_eq!(sent.len(), 1, "and sends it");
++        assert!(sent[0].1.contains("abc"), "{}", sent[0].1);
++    }
++
++    #[test]
++    fn the_others_changes_wait_while_something_is_dragged() {
++        let mut a = app("Hello");
++        joined("me2");
++        sync_at(&mut a, 0.0, false);
++        // Someone else's room, from the same document.
++        let mut you = Room::new("you", &a.session.doc, (0, 0), false, 0.0);
++        let mut theirs = Session::new(a.session.doc.clone());
++        theirs.run("text.insert", &json!({ "text": "Oh " })).unwrap();
++        you.share(&theirs.doc, &theirs.sel.focus, 0.0);
++        let payload = you.take_out().remove(0);
++        hub("ops", json!({ "seq": 1, "connectionId": "you", "payload": payload }));
++        let text = |a: &WordApp| a.session.doc.plain_text(StoryRef::Body);
++        assert!(sync_at(&mut a, 1.0, true), "looks again soon");
++        assert_eq!(text(&a), "Hello");
++        sync_at(&mut a, 2.0, false);
++        assert_eq!(text(&a), "Oh Hello");
++        assert!(a.session.dirty, "there is something to save");
++    }
++}
