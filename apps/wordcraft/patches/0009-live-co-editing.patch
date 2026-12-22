@@ -1892,10 +1892,10 @@ index 0000000..65ea20f
 +}
 diff --git a/crates/engine/src/collab/room.rs b/crates/engine/src/collab/room.rs
 new file mode 100644
-index 0000000..250764d
+index 0000000..0e6556b
 --- /dev/null
 +++ b/crates/engine/src/collab/room.rs
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,672 @@
 +//! The shared document as the room agrees on it, for one person.
 +//!
 +//! The editors hub gives every message a number and sends it to everybody in that order. A change
@@ -2046,7 +2046,8 @@ index 0000000..250764d
 +
 +/// An answer this person owes unless someone else gives it first.
 +enum Owed {
-+    Document { at: u64, last: u64, doc: Box<Document> },
++    /// To the question numbered `at`, asked by `by`.
++    Document { at: u64, by: String, last: u64, doc: Box<Document> },
 +    File(Digest),
 +}
 +
@@ -2094,11 +2095,18 @@ index 0000000..250764d
 +    digests: HashMap<*const Vec<u8>, (Arc<Vec<u8>>, Digest)>,
 +    /// Files the room has had from this person or another.
 +    shared_files: HashSet<Digest>,
++    /// This person's file and need messages the room hasn't numbered yet, by id: one the hub
++    /// refuses is sent again when it is wanted again.
++    on_their_way: HashMap<String, (char, Digest)>,
 +    /// Pictures (`true`) and kept files in the document whose bytes aren't here yet.
 +    missing: Vec<(bool, String, Digest)>,
 +    asked_for: HashSet<Digest>,
 +    owed: Vec<(f64, Owed)>,
 +    out: Vec<String>,
++    /// Went on without the others' document while they were there ([`Room::on_my_own`]): `last`
++    /// may not be the one they hold. Nothing goes out on top of it; the next change of theirs, or
++    /// of this person's, asks for the document again.
++    unsure: bool,
 +}
 +
 +impl Room {
@@ -2121,10 +2129,12 @@ index 0000000..250764d
 +            files: HashMap::new(),
 +            digests: HashMap::new(),
 +            shared_files: HashSet::new(),
++            on_their_way: HashMap::new(),
 +            missing: Vec::new(),
 +            asked_for: HashSet::new(),
 +            owed: Vec::new(),
 +            out: Vec::new(),
++            unsure: false,
 +        };
 +        if ask {
 +            room.ask(now, Vec::new());
@@ -2152,6 +2162,7 @@ index 0000000..250764d
 +    fn ask(&mut self, now: f64, log: Vec<Logged>) {
 +        let id = self.send(&Message::Ask {});
 +        self.sent = None;
++        self.unsure = false;
 +        self.phase = Phase::Joining { asked: (id, None), since: now, log };
 +    }
 +
@@ -2166,6 +2177,15 @@ index 0000000..250764d
 +        let id = payload.split(' ').next().and_then(|h| h.get(1..)).unwrap_or_default();
 +        if self.sent.as_ref().is_some_and(|s| s.id == id) {
 +            self.sent = None;
++        }
++        match self.on_their_way.remove(id) {
++            Some(('f', file)) => {
++                self.shared_files.remove(&file);
++            }
++            Some((_, file)) => {
++                self.asked_for.remove(&file);
++            }
++            None => {}
 +        }
 +    }
 +
@@ -2230,7 +2250,10 @@ index 0000000..250764d
 +                {
 +                    asked.1 = Some(seq);
 +                } else if !mine && self.is_live() {
-+                    self.owed.push((now, Owed::Document { at: seq, last: self.last, doc: Box::new(self.base.clone()) }));
++                    // Someone who asks again has given up on their last question.
++                    let by = id.rsplit_once('-').map_or("", |(by, _)| by).to_owned();
++                    self.owed.retain(|(_, o)| !matches!(o, Owed::Document { by: b, .. } if *b == by));
++                    self.owed.push((now, Owed::Document { at: seq, by, last: self.last, doc: Box::new(self.base.clone()) }));
 +                }
 +            }
 +            Message::Document { at, last, doc, media, kept_files } => {
@@ -2241,11 +2264,13 @@ index 0000000..250764d
 +                }
 +            }
 +            Message::Need { file } => {
++                self.on_their_way.remove(id);
 +                if !mine && self.has(&file) {
 +                    self.owed.push((now, Owed::File(file)));
 +                }
 +            }
 +            Message::File { file, bytes } => {
++                self.on_their_way.remove(id);
 +                self.owed.retain(|(_, o)| !matches!(o, Owed::File(f) if *f == file));
 +                self.shared_files.insert(file.clone());
 +                if !self.files.contains_key(&file)
@@ -2295,6 +2320,14 @@ index 0000000..250764d
 +    fn change(&mut self, Logged { seq, id, on, patch, caret }: Logged, now: f64) {
 +        let mine = self.sent.as_ref().is_some_and(|s| s.id == id);
 +        let by = id.rsplit_once('-').map_or("", |(by, _)| by);
++        // Made on top of a change this copy doesn't count: it isn't the room's (nobody counts
++        // past the latest). Or this copy went on unsure of the room's last, and the others are
++        // there after all.
++        if on > self.last || (self.unsure && by != self.me) {
++            log::warn!("live editing: change {seq} is on top of {on}, and this copy's last is {}; asking for the document", self.last);
++            self.ask(now, Vec::new());
++            return;
++        }
 +        if on != self.last {
 +            // Someone else's came first; what it holds goes again on top of that, next.
 +            if mine {
@@ -2381,6 +2414,11 @@ index 0000000..250764d
 +
 +    /// Nobody answered, or nobody is there: this person's file and the room's changes since it was
 +    /// saved are the document. A change that doesn't fit is one the file holds already.
++    ///
++    /// `last` is exact when a change since the save counted: it was made on top of the last one
++    /// the file holds. Without one, `from` is only a guess (a save can follow a question, an
++    /// answer, or a change that came second); [`Room::tick`] marks the room unsure when people
++    /// who could hold another are there.
 +    fn on_my_own(&mut self, from: u64, log: Vec<Logged>) {
 +        self.phase = Phase::Live;
 +        // The last change the file holds that counted: the ones made since are on top of it, and
@@ -2406,12 +2444,17 @@ index 0000000..250764d
 +            Phase::Joining { since, log, .. } if now - *since > GIVE_UP_AFTER || members.len() < 2 => {
 +                let (log, from) = (std::mem::take(log), self.last);
 +                self.on_my_own(from, log);
++                self.unsure = true;
 +            }
 +            Phase::CatchingUp { from, until, log } if through >= *until => {
 +                let (log, from) = (std::mem::take(log), *from);
 +                self.on_my_own(from, log);
 +            }
 +            _ => {}
++        }
++        // Alone, there is nobody whose last could differ; whoever comes asks for this one.
++        if members.len() < 2 {
++            self.unsure = false;
 +        }
 +        if self.is_live() {
 +            self.fill();
@@ -2423,7 +2466,7 @@ index 0000000..250764d
 +        let due: Vec<(f64, Owed)> = due;
 +        for (_, what) in due {
 +            match what {
-+                Owed::Document { at, last, doc } => self.answer(at, last, &doc),
++                Owed::Document { at, last, doc, .. } => self.answer(at, last, &doc),
 +                Owed::File(file) => self.send_file(&file),
 +            }
 +        }
@@ -2447,7 +2490,8 @@ index 0000000..250764d
 +    fn send_file(&mut self, file: &Digest) {
 +        if let Some(bytes) = self.files.get(file).cloned() {
 +            self.shared_files.insert(file.clone());
-+            self.send(&Message::File { file: file.clone(), bytes: STANDARD.encode(&*bytes) });
++            let id = self.send(&Message::File { file: file.clone(), bytes: STANDARD.encode(&*bytes) });
++            self.on_their_way.insert(id, ('f', file.clone()));
 +        }
 +    }
 +
@@ -2465,7 +2509,8 @@ index 0000000..250764d
 +                if picture { &mut d.media } else { &mut d.passthrough }.insert(key, bytes.clone());
 +            } else {
 +                if self.asked_for.insert(file.clone()) {
-+                    self.send(&Message::Need { file: file.clone() });
++                    let id = self.send(&Message::Need { file: file.clone() });
++                    self.on_their_way.insert(id, ('q', file.clone()));
 +                }
 +                self.missing.push((picture, key, file));
 +            }
@@ -2507,6 +2552,11 @@ index 0000000..250764d
 +            d
 +        });
 +        let Some(patch) = patch else { return false };
++        // On top of a last the others may not hold, it would count only here: find out first.
++        if self.unsure {
++            self.ask(now, Vec::new());
++            return false;
++        }
 +        for file in used {
 +            if !self.shared_files.contains(&file) {
 +                self.send_file(&file);
@@ -2520,10 +2570,10 @@ index 0000000..250764d
 +}
 diff --git a/crates/engine/src/collab/tests.rs b/crates/engine/src/collab/tests.rs
 new file mode 100644
-index 0000000..25f0c9a
+index 0000000..dfe35f4
 --- /dev/null
 +++ b/crates/engine/src/collab/tests.rs
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,585 @@
 +use serde_json::json;
 +use wordcraft_doc::{Block, Document, Paragraph, Pos, StoryRef, para_block};
 +
@@ -2890,6 +2940,67 @@ index 0000000..25f0c9a
 +    assert_same(h.people[0].room.base(), h.people[1].room.base(), "bo");
 +}
 +
++#[test]
++fn whoever_gives_up_waiting_for_the_document_still_ends_with_the_room() {
++    let mut h = Hub::new(&doc("Start"), &["ada", "bo"]);
++    h.settle();
++    h.run(0, "text.insert", json!({"text": "Saved "}));
++    h.settle();
++    // Dan comes and goes: the last message before the save is an answer, not a change.
++    h.join(&doc("Start"), "dan");
++    h.settle();
++    h.people.pop();
++    let file = h.people[0].session.doc.clone();
++    // Cy opens the file as saved now, and the others don't answer in time.
++    h.join(&file, "cy");
++    for _ in 0..100 {
++        h.now += 0.1;
++        h.frame(2, usize::MAX);
++    }
++    assert!(h.people[2].room.is_live(), "went on with the file");
++    h.run(2, "text.insert", json!({"text": "cy "}));
++    h.run(0, "text.insert", json!({"text": "ada "}));
++    h.settle();
++    h.all_same();
++    let t = h.text(1);
++    assert!(t.contains("cy ") && t.contains("ada ") && t.contains("Saved ") && t.contains("Start"), "{t}");
++    // And the room goes on as one.
++    h.run(1, "text.insert", json!({"text": "bo "}));
++    h.run(2, "text.insert", json!({"text": "more "}));
++    h.settle();
++    h.all_same();
++    assert!(h.text(0).contains("bo ") && h.text(0).contains("more "), "{}", h.text(0));
++}
++
++#[test]
++fn a_change_on_top_of_one_this_copy_never_counted_asks_for_the_document() {
++    let mut h = Hub::new(&doc("one"), &["ada", "bo"]);
++    h.settle();
++    h.run(0, "text.insert", json!({"text": "w"}));
++    h.settle();
++    // Bo's last falls behind the room's behind its back.
++    h.people[1].room = Room::new("bo", &h.people[1].session.doc, (0, 0), false, h.now);
++    h.run(0, "text.insert", json!({"text": "x"}));
++    h.settle();
++    h.all_same();
++}
++
++#[test]
++fn a_picture_the_hub_refused_goes_again() {
++    let start = doc("Start");
++    let mut room = Room::new("ada", &start, (0, 0), false, 0.0);
++    let mut d = start.clone();
++    d.media.insert("image1.png".into(), std::sync::Arc::new(vec![9; 10]));
++    assert!(room.share(&d, &Pos::body(0, 0), 0.0));
++    for m in room.take_out() {
++        room.refused(&m);
++    }
++    assert!(!room.is_sending());
++    d.body.push(para_block(Paragraph::new()));
++    assert!(room.share(&d, &Pos::body(0, 0), 1.0));
++    assert!(room.take_out().iter().any(|m| m.starts_with('f')), "the picture goes with the change again");
++}
++
 +/// A small random number generator, the same every time.
 +struct Dice(u64);
 +
@@ -3231,10 +3342,10 @@ index df78b73..b903cf8 100644
  pub mod mini_toolbar;
 diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
 new file mode 100644
-index 0000000..c043636
+index 0000000..fda77fa
 --- /dev/null
 +++ b/crates/ui-egui/src/live_edit.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,247 @@
 +//! EASI live editing (EASW-647): the shared document and the room's messages.
 +//!
 +//! Once a frame, before the logic pass, [`sync`]:
@@ -3253,6 +3364,7 @@ index 0000000..c043636
 +
 +use easi_collab::Edit;
 +use wordcraft_engine::collab::{Room, SHARE_EVERY};
++use wordcraft_engine::doc::Document;
 +
 +use crate::WordApp;
 +
@@ -3264,6 +3376,9 @@ index 0000000..c043636
 +    sent: HashMap<u64, String>,
 +    /// The revision of the document when it was last compared with the room's.
 +    compared: Option<u64>,
++    /// The document on screen as it was opened, by its id. The room starts from it, so what this
++    /// person changed before the room was there is theirs, to merge and send, not the room's.
++    opened: Option<(u64, Document)>,
 +}
 +
 +thread_local! {
@@ -3294,12 +3409,15 @@ index 0000000..c043636
 +
 +impl Shared {
 +    fn run(&mut self, app: &mut WordApp, live: &mut easi_collab::Live, now: f64, busy: bool) -> bool {
++        let doc = app.session.document_id();
++        if self.opened.as_ref().is_none_or(|(d, _)| *d != doc) {
++            self.opened = Some((doc, app.session.doc.clone()));
++        }
 +        if !live.is_live() {
-+            *self = Shared::default();
++            *self = Shared { opened: self.opened.take(), ..Shared::default() };
 +            return false;
 +        }
 +        live.tick(now);
-+        let doc = app.session.document_id();
 +        // The session's document is the file the host sent. While that one still waits for its
 +        // password, the empty document on screen isn't it, and mustn't go to whoever joins.
 +        if live.session_doc().is_none() && app.session.path.is_none() {
@@ -3315,7 +3433,9 @@ index 0000000..c043636
 +            let at = live.joined_range().unwrap_or_default();
 +            // Whoever was here first has the document; everyone else asks for it.
 +            let ask = members.first() != Some(&me);
-+            *self = Shared { room: Some((doc, Room::new(&me, &app.session.doc, at, ask, now))), ..Shared::default() };
++            let opened = self.opened.take().filter(|(d, _)| *d == doc);
++            let room = Room::new(&me, opened.as_ref().map_or(&app.session.doc, |(_, d)| d), at, ask, now);
++            *self = Shared { room: Some((doc, room)), opened, ..Shared::default() };
 +        }
 +        let Some((_, room)) = &mut self.room else { return false };
 +        for edit in live.take_edits() {
@@ -3423,6 +3543,34 @@ index 0000000..c043636
 +        file.run("text.insert", json!({ "text": "y" })).unwrap();
 +        sync_at(&mut file, 3.0, false);
 +        assert_eq!(submitted().len(), 1);
++    }
++
++    #[test]
++    fn what_was_typed_before_the_room_was_there_is_merged_and_sent() {
++        let mut a = app("Hello");
++        sync_at(&mut a, 0.0, false);
++        // Typed while the connection is made.
++        a.run("text.insert", json!({ "text": "abc" })).unwrap();
++        sync_at(&mut a, 0.5, false);
++        // Someone is there already, and has changed the document since it was saved.
++        hub("joined", json!({ "connectionId": "me4", "members": [{ "connectionId": "you", "joinedAt": 1 }, { "connectionId": "me4", "joinedAt": 2 }], "seq": 0 }));
++        sync_at(&mut a, 1.0, false);
++        let ask = submitted();
++        assert_eq!(ask.len(), 1, "asks for the document");
++        hub("submitted", json!({ "id": ask[0].0, "seq": 1 }));
++        let mut you = Room::new("you", &Document::from_text("Oh Hello"), (0, 0), false, 0.0);
++        you.receive(1, &ask[0].1, 1.0);
++        you.tick(&["you".into(), "me4".into()], "you", 1, 1.0);
++        for (i, payload) in you.take_out().into_iter().enumerate() {
++            hub("ops", json!({ "seq": 2 + i, "connectionId": "you", "payload": payload }));
++        }
++        sync_at(&mut a, 1.5, false);
++        sync_at(&mut a, 2.0, false);
++        let text = a.session.doc.plain_text(StoryRef::Body);
++        assert!(text.contains("abc") && text.contains("Oh "), "{text}");
++        let sent = submitted();
++        assert_eq!(sent.len(), 1, "and sends it");
++        assert!(sent[0].1.contains("abc"), "{}", sent[0].1);
 +    }
 +
 +    #[test]
