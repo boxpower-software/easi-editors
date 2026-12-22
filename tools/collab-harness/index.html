@@ -79,6 +79,8 @@ const SAMPLES = {
     name: "harness.csv",
     text: ["Item,Qty,Price", "Panels,10,250", "Batteries,4,900", "Inverter,1,1800", ""].join("\n"),
   },
+  // Three slides (a title slide, "Site plan", "Costs"), served next to this page.
+  deckcraft: { name: "harness.pptx", url: "harness.pptx" },
 };
 
 const post = (message, transfer = []) => frame.contentWindow.postMessage(message, location.origin, transfer);
@@ -128,12 +130,16 @@ window.addEventListener("message", (event) => {
       log(`frame → ready ${data.appVersion || ""}`);
       post({ type: `${app}:host`, version: "1" });
       const sample = SAMPLES[app];
-      if (sample) {
-        const bytes = new TextEncoder().encode(sample.text).buffer;
-        post({ type: `${app}:open`, name: sample.name, bytes }, [bytes]);
-      }
+      const opened = !sample
+        ? Promise.resolve()
+        : (sample.url ? fetch(sample.url).then((r) => r.arrayBuffer()) : Promise.resolve(new TextEncoder().encode(sample.text).buffer)).then((bytes) =>
+            post({ type: `${app}:open`, name: sample.name, bytes }, [bytes]),
+          );
       // The file first, then the room: the editor takes the document on screen as the shared one.
-      setTimeout(() => connectHub().catch((e) => { status("hub failed"); log(`hub: ${e}`); }), 500);
+      opened
+        .then(() => new Promise((done) => setTimeout(done, 500)))
+        .then(connectHub)
+        .catch((e) => { status("hub failed"); log(`hub: ${e}`); });
       break;
     }
     case `${app}:collab-presence`:
