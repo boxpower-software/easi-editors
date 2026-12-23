@@ -45,7 +45,13 @@ pub enum Out {
     Presence(String),
     /// `<app>:collab-submit`, `-since` or `-applied`.
     Edits(Request),
+    /// `<app>:collab-leave { reason }`: this editor works alone from now on ([`Live::leave`]).
+    /// The host leaves the room and treats the file as not live.
+    Leave(&'static str),
 }
+
+/// Why an editor leaves live editing for a file with a password ([`Live::leave`]).
+pub const PASSWORD: &str = "this file has a password";
 
 /// The most presence messages sent per second.
 const PRESENCE_PER_SECOND: f64 = 20.0;
@@ -150,6 +156,10 @@ pub struct Live {
     edits: edits::Edits,
     /// Where the opened file stood in the room's edits when it was joined, and the room's latest.
     range: Option<(u64, u64)>,
+    /// Why this editor left live editing for good ([`Live::leave`]), shown to the person.
+    off: Option<&'static str>,
+    /// `<app>:collab-leave` waits to be posted.
+    leaving: bool,
 }
 
 impl Live {
@@ -174,8 +184,12 @@ impl Live {
         self.me.is_some() && self.members.first().map(|m| &m.connection_id) == self.me.as_ref()
     }
 
-    /// A hub event the host forwarded. Unknown events and malformed ones are ignored.
+    /// A hub event the host forwarded. Unknown events and malformed ones are ignored, and so is
+    /// everything once this editor has left ([`Live::leave`]).
     pub fn apply(&mut self, event: &str, data: &Value) {
+        if self.off.is_some() {
+            return;
+        }
         match event {
             "joined" => {
                 let Some(me) = data.get("connectionId").and_then(Value::as_str) else { return };
@@ -221,6 +235,23 @@ impl Live {
                 self.edits.apply(event, data, me.as_deref());
             }
         }
+    }
+
+    /// Leaves live editing for good, saying why (shown where the others' avatars would be). For
+    /// a file that must not go through the room as it is: one with a password, which the room
+    /// would hold and pass on unprotected. Nothing more is sent, everything the room sends is
+    /// ignored, and the host is told once (`<app>:collab-leave`) so it leaves the room too, and
+    /// saves as it does without live editing.
+    pub fn leave(&mut self, why: &'static str) {
+        if self.off.is_some() {
+            return;
+        }
+        *self = Live { off: Some(why), leaving: true, ..Live::default() };
+    }
+
+    /// Why this editor left live editing ([`Live::leave`]), if it has.
+    pub fn off(&self) -> Option<&'static str> {
+        self.off
     }
 
     /// This connection's id in the room, once joined.
@@ -311,6 +342,11 @@ impl Live {
     pub fn take_outbox(&mut self) -> Vec<Out> {
         let mut out: Vec<Out> = std::mem::take(&mut self.outbox).into_iter().map(Out::Presence).collect();
         out.extend(self.edits.take_requests().into_iter().map(Out::Edits));
+        if std::mem::take(&mut self.leaving)
+            && let Some(why) = self.off
+        {
+            out.push(Out::Leave(why));
+        }
         out
     }
 }
@@ -360,6 +396,10 @@ impl Canvas<'_> {
     pub fn show(self, ui: &mut Ui, to_screen: impl Fn([f64; 2]) -> Pos2) {
         let now = ui.input(|i| i.time);
         with(|live| {
+            if let Some(why) = live.off() {
+                show_off(ui, self.rect, why);
+                return;
+            }
             if !live.is_session_doc(self.doc) {
                 // Another document is on screen: this person's pointer is not on the shared one.
                 live.report(None, "", now);
@@ -409,6 +449,16 @@ fn paint_cursor(painter: &Painter, tip: Pos2, name: &str, fill: Color32) {
     let tag = Rect::from_min_size(at, text.size() + vec2(8.0, 4.0));
     painter.rect_filled(tag, 3.0, fill);
     painter.galley(tag.min + vec2(4.0, 2.0), text, ink_on(fill));
+}
+
+/// Where the avatars would be: live editing is off here, and why.
+fn show_off(ui: &mut Ui, canvas: Rect, why: &str) {
+    let painter = ui.painter_at(canvas);
+    let text = painter.layout_no_wrap(format!("Live editing is off: {why}"), FontId::proportional(11.0), Color32::WHITE);
+    let size = text.size() + vec2(16.0, 8.0);
+    let pill = Rect::from_min_size(pos2(canvas.right() - 8.0 - size.x, canvas.top() + 8.0), size);
+    painter.rect_filled(pill, size.y / 2.0, Color32::from_gray(90));
+    painter.galley(pill.min + vec2(8.0, 4.0), text, Color32::WHITE);
 }
 
 /// The others' avatars at the canvas' top right, newest on the left, with their names on hover;
