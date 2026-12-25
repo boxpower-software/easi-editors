@@ -13,7 +13,7 @@ fn presence(live: &mut Live) -> Vec<String> {
         .into_iter()
         .filter_map(|out| match out {
             Out::Presence(state) => Some(state),
-            Out::Edits(_) => None,
+            Out::Edits(_) | Out::Leave(_) => None,
         })
         .collect()
 }
@@ -24,7 +24,7 @@ fn requests(live: &mut Live) -> Vec<Request> {
         .into_iter()
         .filter_map(|out| match out {
             Out::Edits(request) => Some(request),
-            Out::Presence(_) => None,
+            Out::Presence(_) | Out::Leave(_) => None,
         })
         .collect()
 }
@@ -294,4 +294,31 @@ fn joining_waits_a_frame_for_the_file_sent_before_it() {
     assert_eq!(due(&mut held, events(&["presence", "joined", "ops"])), events(&["presence"]));
     assert_eq!(due(&mut held, events(&["memberJoined"])), events(&["joined", "ops", "memberJoined"]), "in order, one frame later");
     assert_eq!(due(&mut held, events(&["ops"])), events(&["ops"]), "nothing else waits");
+}
+
+#[test]
+fn leaving_tells_the_host_once_and_ignores_the_room_after() {
+    let mut live = joined_as_b();
+    assert!(live.is_session_doc(1));
+    live.report(Some([1.0, 2.0]), "model", 0.0);
+    let id = live.submit("mine".into()).unwrap();
+    live.leave("this file has a password");
+    assert!(!live.is_live());
+    assert_eq!(live.off(), Some("this file has a password"));
+    assert_eq!(live.others().count(), 0, "nobody is shown");
+    let out = live.take_outbox();
+    assert!(matches!(out.as_slice(), [Out::Leave("this file has a password")]), "only the leave goes, not what waited: {out:?}");
+    live.leave("again");
+    assert!(live.take_outbox().is_empty(), "the host is told once");
+    assert_eq!(live.off(), Some("this file has a password"));
+    // The room's events until the host has left change nothing.
+    live.apply("ops", &json!({ "seq": 1, "baseSeq": 0, "connectionId": "a", "payload": "theirs" }));
+    live.apply("submitted", &json!({ "id": id, "seq": 2 }));
+    live.apply("memberJoined", &member("c", "3", "Cy", 30));
+    live.apply("joined", &json!({ "connectionId": "b2", "members": [member("b2", "2", "Bo", 40)], "seq": 2 }));
+    assert!(!live.is_live() && live.take_edits().is_empty() && live.members().is_empty());
+    assert!(live.submit("more".into()).is_none(), "nothing more is sent");
+    assert!(!live.is_session_doc(1));
+    live.report(Some([3.0, 4.0]), "model", 1.0);
+    assert!(live.take_outbox().is_empty());
 }

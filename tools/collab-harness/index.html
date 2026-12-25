@@ -13,6 +13,8 @@
     frame { type: "<app>:collab-since", afterSeq }  →  hub.OpsSince(afterSeq)
          →  frame  collab "since" { resync, head, ops, more }
     frame { type: "<app>:collab-applied", seq }  →  kept: the seq a save holds
+    frame { type: "<app>:collab-leave", reason }  →  hub.stop(), for good: the file is one that
+         must not be edited live (a password); nothing more goes to the room or comes from it
     every 30 s  →  hub.Heartbeat()
 
   `from` on joined: where the opened file stands in the room's edits. The harness opens the same
@@ -91,6 +93,9 @@ const post = (message, transfer = []) => frame.contentWindow.postMessage(message
 
 let hub = null;
 let relay = Promise.resolve();
+let heartbeat = null;
+/** The editor left live editing (`collab-leave`): the hub stays stopped. */
+let left = false;
 
 /** Where the opened sample stands in the room's edits (see the comment at the top). */
 async function startingPoint(joined) {
@@ -103,6 +108,7 @@ async function startingPoint(joined) {
   return joined.seq;
 }
 async function connectHub() {
+  if (left) return;
   const url = token ? hubUrl : `${hubUrl}?drive_item_id=${encodeURIComponent(item)}&user_id=${encodeURIComponent(user)}&name=${encodeURIComponent(name)}`;
   hub = new signalR.HubConnectionBuilder()
     .withUrl(url, { accessTokenFactory: token ? () => token : undefined, skipNegotiation: true, transport: signalR.HttpTransportType.WebSockets })
@@ -120,10 +126,11 @@ async function connectHub() {
   }
   hub.onreconnecting(() => status("reconnecting…"));
   hub.onreconnected(() => status("live"));
-  hub.onclose(() => status("closed"));
+  hub.onclose(() => left || status("closed"));
   await hub.start();
+  if (left) return hub.stop();
   status("live");
-  setInterval(() => hub.state === "Connected" && hub.invoke("Heartbeat").catch((e) => log(`heartbeat: ${e}`)), 30000);
+  heartbeat = setInterval(() => hub.state === "Connected" && hub.invoke("Heartbeat").catch((e) => log(`heartbeat: ${e}`)), 30000);
 }
 
 window.addEventListener("message", (event) => {
@@ -169,6 +176,13 @@ window.addEventListener("message", (event) => {
       break;
     case `${app}:collab-applied`:
       applied = data.seq;
+      break;
+    case `${app}:collab-leave`:
+      log(`frame → leave: ${data.reason}`);
+      left = true;
+      clearInterval(heartbeat);
+      if (hub) hub.stop();
+      status(`off: ${data.reason}`);
       break;
     case `${app}:dirty`:
     case `${app}:save`:

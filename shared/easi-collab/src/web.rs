@@ -1,5 +1,5 @@
 //! The host side, in the browser: `<app>:collab` messages from the same-origin parent page in;
-//! `<app>:collab-presence`, `-submit`, `-since` and `-applied` out. Heard only from
+//! `<app>:collab-presence`, `-submit`, `-since`, `-applied` and `-leave` out. Heard only from
 //! `?host=parent` framing (the parent window, this origin), as craft-web-host hears its own
 //! messages.
 
@@ -81,7 +81,7 @@ pub(crate) fn pump() {
 
 /// Posts what waits for the host: presence as `<app>:collab-presence { state }`; edits as
 /// `<app>:collab-submit { id, baseSeq, payload }`, `<app>:collab-since { afterSeq }` and
-/// `<app>:collab-applied { seq }`.
+/// `<app>:collab-applied { seq }`; leaving as `<app>:collab-leave { reason }`.
 pub(crate) fn post_outbox() {
     let out = crate::with(crate::Live::take_outbox);
     if out.is_empty() {
@@ -114,6 +114,10 @@ pub(crate) fn post_outbox() {
                 crate::Out::Edits(crate::Request::Applied { seq }) => {
                     set("type", format!("{app}:collab-applied").into());
                     set("seq", (seq as f64).into());
+                }
+                crate::Out::Leave(reason) => {
+                    set("type", format!("{app}:collab-leave").into());
+                    set("reason", reason.into());
                 }
             }
             let _ = parent.post_message(&message, &origin);
