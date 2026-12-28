@@ -1,0 +1,532 @@
+diff --git a/crates/pptx/src/ids.rs b/crates/pptx/src/ids.rs
+new file mode 100644
+index 0000000..bd7cd7a
+--- /dev/null
++++ b/crates/pptx/src/ids.rs
+@@ -0,0 +1,83 @@
++//! The model's ids kept in the file, so a slide, layout, master or media item has the same id each
++//! time the deck is opened.
++//!
++//! Shapes keep theirs in `p:cNvPr`; PresentationML has no place for the others (a slide's `p:sldId`
++//! is the file's own number, and media has none), and the reader would give them out by position.
++//! People editing one deck together name slides, layouts and pictures by id, so someone opening the
++//! saved file must read the ids the person who saved it had. They go in an extension of
++//! `presentation.xml`, by part name; other programs pass over it. A list that no longer fits the
++//! file (another program renamed its parts) still gives every reader the same ids.
++
++use std::collections::{BTreeMap, HashMap, HashSet};
++
++use craft_xml::{El, Local, Writer, value};
++
++use crate::read::shapes::MAX_KEPT_ID;
++
++/// Extension URI of the list of ids in `presentation.xml`.
++pub(crate) const EXT_URI: &str = "{7E4F2C1A-9B3D-4E58-A6C7-1D0E5B82F934}";
++const NS: &str = "urn:easi:slides:ids";
++/// Entries read from a file; the parts past it get ids by position.
++const MAX_ENTRIES: usize = 200_000;
++
++/// The name an external link goes under in the list: it has no part.
++pub(crate) fn link_key(url: &str) -> String {
++    format!("link:{url}")
++}
++
++/// The ids a file keeps, by part name.
++#[derive(Default)]
++pub(crate) struct Kept {
++    by_part: HashMap<String, u32>,
++    given: HashSet<u32>,
++}
++
++impl Kept {
++    pub(crate) fn read(pres: &El) -> Kept {
++        let mut kept = Kept::default();
++        let Some(ext) = pres.child(Local("extLst")).and_then(|l| l.children(Local("ext")).find(|e| e.attr_local("uri") == Some(EXT_URI))) else {
++            return kept;
++        };
++        let Some(list) = ext.child(Local("ids")) else { return kept };
++        for e in list.children(Local("id")).take(MAX_ENTRIES) {
++            if let (Some(part), Some(id)) = (e.attr_local("part"), e.attr_local("val").and_then(value::to_u32_lossy))
++                && (1..MAX_KEPT_ID).contains(&id)
++            {
++                kept.by_part.insert(part.to_string(), id);
++            }
++        }
++        kept
++    }
++    /// The highest id kept: new ones start after it.
++    pub(crate) fn highest(&self) -> u32 {
++        self.by_part.values().copied().max().unwrap_or(0)
++    }
++    /// The id kept for `key` (a normalized part name or a [`link_key`]); each id is given once.
++    pub(crate) fn take(&mut self, key: &str) -> Option<u32> {
++        let id = *self.by_part.get(key)?;
++        self.given.insert(id).then_some(id)
++    }
++}
++
++/// The ids of the parts being written.
++#[derive(Default)]
++pub(crate) struct Written(BTreeMap<String, u32>);
++
++impl Written {
++    pub(crate) fn part(&mut self, part: &str, id: u32) {
++        self.0.insert(craft_opc::normalize(part), id);
++    }
++    pub(crate) fn link(&mut self, url: &str, id: u32) {
++        self.0.insert(link_key(url), id);
++    }
++    /// Writes the `p:ext` element.
++    pub(crate) fn write(&self, w: &mut Writer) {
++        w.tag("p:ext").attr("uri", EXT_URI).open();
++        w.tag("easi:ids").attr("xmlns:easi", NS).open();
++        for (part, id) in &self.0 {
++            w.tag("easi:id").attr("part", part).attr("val", id).empty();
++        }
++        w.close();
++        w.close();
++    }
++}
+diff --git a/crates/pptx/src/lib.rs b/crates/pptx/src/lib.rs
+index d206caa..fcd588b 100644
+--- a/crates/pptx/src/lib.rs
++++ b/crates/pptx/src/lib.rs
+@@ -12,6 +12,7 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
+ pub mod anim;
++mod ids;
+ mod maps;
+ mod package;
+ pub mod placeholder;
+diff --git a/crates/pptx/src/read.rs b/crates/pptx/src/read.rs
+index 588ba13..2547efc 100644
+--- a/crates/pptx/src/read.rs
++++ b/crates/pptx/src/read.rs
+@@ -1,7 +1,7 @@
+ //! PPTX import: package → [`Presentation`].
+ 
+ pub(crate) mod chart;
+-mod shapes;
++pub(crate) mod shapes;
+ mod timing;
+ 
+ use std::cell::Cell;
+@@ -30,6 +30,8 @@ pub struct Imp<'a> {
+     pub media: Vec<MediaItem>,
+     pub media_by_part: HashMap<String, MediaId>,
+     pub next: u32,
++    /// The ids the file keeps for its parts (see [`crate::ids`]).
++    pub kept_ids: crate::ids::Kept,
+     pub slide_by_part: HashMap<String, SlideId>,
+     pub custom_show_names: HashMap<String, String>,
+     /// GUIDs (upper case) of the table styles the file defines.
+@@ -73,6 +75,7 @@ impl<'a> Imp<'a> {
+             media: vec![],
+             media_by_part: HashMap::new(),
+             next,
++            kept_ids: crate::ids::Kept::default(),
+             slide_by_part: HashMap::new(),
+             custom_show_names: HashMap::new(),
+             table_style_ids: Vec::new(),
+@@ -101,6 +104,13 @@ impl<'a> Imp<'a> {
+         self.next = self.next.saturating_add(1);
+         self.next
+     }
++    /// The id the file keeps for a part, else a fresh one.
++    pub fn id_for(&mut self, part: &str) -> u32 {
++        match self.kept_ids.take(&craft_opc::normalize(part)) {
++            Some(id) => id,
++            None => self.alloc(),
++        }
++    }
+     /// Media item for an internal part, read once.
+     pub fn media_for(&mut self, part: &str) -> Option<MediaId> {
+         let key = craft_opc::normalize(part);
+@@ -110,7 +120,7 @@ impl<'a> Imp<'a> {
+         let data = self.pkg.get_shared(part)?.clone();
+         let name = craft_opc::file_of(self.pkg.original_name(part).unwrap_or(part)).to_string();
+         let content_type = self.pkg.content_type(part).filter(|c| !c.is_empty()).unwrap_or_else(|| crate::mime_for(&name).to_string());
+-        let id = MediaId(self.alloc());
++        let id = MediaId(self.id_for(part));
+         self.media.push(MediaItem { id, name, content_type, data, link: None });
+         self.media_by_part.insert(key, id);
+         Some(id)
+@@ -120,7 +130,10 @@ impl<'a> Imp<'a> {
+         if let Some(m) = self.media.iter().find(|m| m.link.as_deref() == Some(url)) {
+             return m.id;
+         }
+-        let id = MediaId(self.alloc());
++        let id = match self.kept_ids.take(&crate::ids::link_key(url)) {
++            Some(id) => MediaId(id),
++            None => MediaId(self.alloc()),
++        };
+         let name = url.rsplit('/').next().unwrap_or(url).to_string();
+         let content_type = crate::mime_for(&name).to_string();
+         self.media.push(MediaItem { id, name, content_type, data: Arc::new(vec![]), link: Some(url.to_string()) });
+@@ -439,7 +452,9 @@ fn import_report_with_chart_points(
+     let (master_paths, slide_entries) = master_and_slide_paths(pres_el, &pres_part);
+     let (docs, max_id) = load_part_docs(&pkg, &master_paths, &slide_entries);
+ 
+-    let mut imp = Imp::new(&pkg, defaults, max_id.max(1), chart_points_cap);
++    let kept_ids = crate::ids::Kept::read(pres_el);
++    let mut imp = Imp::new(&pkg, defaults, max_id.max(kept_ids.highest()).max(1), chart_points_cap);
++    imp.kept_ids = kept_ids;
+     // Slide ids first so hyperlinks anywhere can point at slides.
+     let slide_ids = register_slides(&mut imp, &docs, &slide_entries, &mut lost_slides);
+     read_custom_show_names(&mut imp, pres_el);
+@@ -545,7 +560,7 @@ fn register_slides(
+             lost_slides.push(path.clone());
+             continue;
+         }
+-        let id = SlideId(imp.alloc());
++        let id = SlideId(imp.id_for(path));
+         imp.slide_by_part.insert(craft_opc::normalize(path), id);
+         slide_ids.push((*file_id, path.clone(), id));
+     }
+@@ -694,7 +709,7 @@ fn read_sections(p: &mut Presentation, pres_part: &Part, pres_el: &El, file_slid
+     }
+     let kept: String = ext
+         .children(Local("ext"))
+-        .filter(|e| e.attr_local("uri") != Some(crate::SECTION_EXT_URI) && !has_rel_refs(e))
++        .filter(|e| !matches!(e.attr_local("uri"), Some(crate::SECTION_EXT_URI | crate::ids::EXT_URI)) && !has_rel_refs(e))
+         .map(|e| pres_part.keep(e))
+         .collect();
+     if !kept.is_empty() {
+@@ -774,7 +789,7 @@ fn read_notes_master(imp: &mut Imp, p: &mut Presentation, pres_part: &Part) {
+     let Some(r) = pres_part.rels.first("notesMaster") else { return };
+     let Some(d) = load(pkg, &r.target) else { return };
+     let part = Part::new(pkg, &r.target, &d);
+-    let mut m = Master { id: MasterId(imp.alloc()), name: "Notes Master".into(), theme: imp.defaults.theme(), ..Default::default() };
++    let mut m = Master { id: MasterId(imp.id_for(&r.target)), name: "Notes Master".into(), theme: imp.defaults.theme(), ..Default::default() };
+     read_master_theme(imp, &part, &mut m);
+     read_aux_master(imp, &part, &d, &mut m);
+     // Notes text styles are the body's list style; slide masters use title/body/other instead.
+@@ -790,7 +805,7 @@ fn read_handout_master(imp: &mut Imp, p: &mut Presentation, pres_part: &Part) {
+     let Some(r) = pres_part.rels.first("handoutMaster") else { return };
+     let Some(d) = load(pkg, &r.target) else { return };
+     let part = Part::new(pkg, &r.target, &d);
+-    let mut m = Master { id: MasterId(imp.alloc()), name: "Handout Master".into(), theme: imp.defaults.theme(), ..Default::default() };
++    let mut m = Master { id: MasterId(imp.id_for(&r.target)), name: "Handout Master".into(), theme: imp.defaults.theme(), ..Default::default() };
+     if !read_master_theme(imp, &part, &mut m)
+         && let Some(first) = p.masters.first()
+     {
+@@ -1086,7 +1101,7 @@ fn read_master(imp: &mut Imp, path: &str, doc: &Doc, docs: &HashMap<String, Doc>
+         let tp = Part::new(pkg, &t.target, &td);
+         m.theme = craft_drawingml::theme::read_theme(&mut Src(imp, &tp), &td.root);
+     }
+-    m.id = MasterId(imp.alloc());
++    m.id = MasterId(imp.id_for(path));
+     if let Some(cm) = root.child(Local("clrMap")) {
+         m.color_map = color_map(cm);
+     }
+@@ -1153,7 +1168,7 @@ fn read_master(imp: &mut Imp, path: &str, doc: &Doc, docs: &HashMap<String, Doc>
+ fn read_layout(imp: &mut Imp, part: &Part, doc: &Doc) -> Layout {
+     let root = &doc.root;
+     let mut l = Layout {
+-        id: LayoutId(imp.alloc()),
++        id: LayoutId(imp.id_for(&part.name)),
+         kind: LayoutType::from_xml(root.attr_local("type").unwrap_or("cust")),
+         show_master_shapes: root.attr_local("showMasterSp").and_then(value::to_bool).unwrap_or(true),
+         preserve: root.attr_local("preserve").and_then(value::to_bool).unwrap_or(false),
+diff --git a/crates/pptx/src/read/shapes.rs b/crates/pptx/src/read/shapes.rs
+index 3ebaddb..aa80260 100644
+--- a/crates/pptx/src/read/shapes.rs
++++ b/crates/pptx/src/read/shapes.rs
+@@ -561,7 +561,7 @@ fn diagram_data(imp: &mut Imp, target: &str) -> Option<crate::MediaId> {
+     let mut doc = imp.pkg.xml(target)?;
+     strip(&mut doc.root, 0);
+     let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n{}", doc.root.to_xml());
+-    let id = crate::MediaId(imp.alloc());
++    let id = crate::MediaId(imp.id_for(target));
+     let content_type = imp.pkg.content_type(target)?;
+     imp.media.push(crate::MediaItem {
+         id,
+diff --git a/crates/pptx/src/write.rs b/crates/pptx/src/write.rs
+index 30c0b83..f215fe1 100644
+--- a/crates/pptx/src/write.rs
++++ b/crates/pptx/src/write.rs
+@@ -72,6 +72,8 @@ pub struct Exp<'a> {
+     pub defaults: &'a dyn Defaults,
+     pub pkg: PackageOut,
+     media_parts: HashMap<MediaId, String>,
++    /// The id of every part written, for the file to keep (see [`crate::ids`]).
++    ids: crate::ids::Written,
+     /// Each media id's item in `p.media` (the first with the id, as `Presentation::media`).
+     media_at: HashMap<MediaId, usize>,
+     n_image: u32,
+@@ -210,6 +212,7 @@ impl<'a> Exp<'a> {
+         };
+         self.pkg.binary(&name, &ct, m.data.as_ref().clone());
+         self.media_parts.insert(id, name.clone());
++        self.ids.part(&name, id.0);
+         Some(name)
+     }
+     /// A relationship from `o` to a media item (embedded part, or external link).
+@@ -217,6 +220,7 @@ impl<'a> Exp<'a> {
+         let m = self.media(id)?;
+         if m.data.is_empty() {
+             let link = m.link.clone()?;
++            self.ids.link(&link, id.0);
+             return Some(o.rels.add(kind, &link, true));
+         }
+         let part = self.media_part(id)?;
+@@ -570,6 +574,7 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         defaults,
+         pkg: PackageOut::default(),
+         media_parts: HashMap::new(),
++        ids: Default::default(),
+         media_at: {
+             let mut m = HashMap::new();
+             for (i, item) in p.media.iter().enumerate() {
+@@ -590,7 +595,9 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         placeholder: None,
+     };
+     for (i, s) in p.slides.iter().enumerate() {
+-        x.slide_parts.insert(s.id, format!("ppt/slides/slide{}.xml", i + 1));
++        let name = format!("ppt/slides/slide{}.xml", i + 1);
++        x.ids.part(&name, s.id.0);
++        x.slide_parts.insert(s.id, name);
+     }
+     let mut pres = Out::new("ppt/presentation.xml");
+ 
+@@ -603,11 +610,13 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         let mname = format!("ppt/slideMasters/slideMaster{}.xml", mi + 1);
+         let tname = format!("ppt/theme/theme{}.xml", mi + 1);
+         let mut mo = Out::new(&mname);
++        x.ids.part(&mname, m.id.0);
+         let mut lrids = vec![];
+         for l in &m.layouts {
+             n_layout += 1;
+             let lname = format!("ppt/slideLayouts/slideLayout{n_layout}.xml");
+             layout_parts.insert(l.id, lname.clone());
++            x.ids.part(&lname, l.id.0);
+             let rid = mo.rels.add("slideLayout", &craft_opc::relative(&mname, &lname), false);
+             lrids.push(rid);
+             let mut lo = Out::new(&lname);
+@@ -654,6 +663,9 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         dml::list_style(&mut w, &mut Snk(&mut x, &mut no), "p:notesStyle", &nm.style);
+         w.close();
+         x.pkg.xml_part(notes_master, CT_NOTES_MASTER, w.into_bytes());
++        if let Some(m) = &p.notes_master {
++            x.ids.part(notes_master, m.id.0);
++        }
+         x.pkg.rels(notes_master, &no.rels);
+         notes_master_rid = Some(pres.rels.add("notesMaster", &craft_opc::relative("ppt/presentation.xml", notes_master), false));
+     }
+@@ -677,6 +689,7 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         clr_map(&mut w, &hm.color_map);
+         w.close();
+         x.pkg.xml_part(handout_path, CT_HANDOUT_MASTER, w.into_bytes());
++        x.ids.part(handout_path, hm.id.0);
+         x.pkg.rels(handout_path, &ho.rels);
+         handout_rid = Some(pres.rels.add("handoutMaster", &craft_opc::relative("ppt/presentation.xml", handout_path), false));
+     }
+@@ -1123,6 +1136,7 @@ fn write_embedded_fonts(x: &mut Exp, o: &mut Out) -> Vec<WrittenFont> {
+         n = n.saturating_add(1);
+         let name = format!("ppt/fonts/font{n}.fntdata");
+         x.pkg.binary(&name, "application/x-fontdata", bytes);
++        x.ids.part(&name, id.0);
+         let rid = o.rels.add("font", &craft_opc::relative("ppt/presentation.xml", &name), false);
+         seen_part.insert(id, rid.clone());
+         Some(rid)
+@@ -1219,7 +1233,7 @@ fn presentation_xml(x: &mut Exp, o: &mut Out, masters: &[(u64, String)], notes:
+     dml::list_style(&mut w, &mut Snk(x, o), "p:defaultTextStyle", &dts);
+     let sections = section_slides(p);
+     let raw = p.raw_ext.as_deref().filter(|r| !r.trim().is_empty());
+-    if !sections.is_empty() || raw.is_some() {
++    {
+         let mut inner = Writer::new();
+         if !sections.is_empty() {
+             inner.tag("p:ext").attr("uri", crate::SECTION_EXT_URI).open();
+@@ -1239,6 +1253,7 @@ fn presentation_xml(x: &mut Exp, o: &mut Out, masters: &[(u64, String)], notes:
+         if let Some(r) = raw {
+             inner.raw(r);
+         }
++        x.ids.write(&mut inner);
+         ext_list(&mut w, Some(inner.as_str()));
+     }
+     w.close();
+diff --git a/crates/pptx/tests/it/ids.rs b/crates/pptx/tests/it/ids.rs
+new file mode 100644
+index 0000000..f4b93c5
+--- /dev/null
++++ b/crates/pptx/tests/it/ids.rs
+@@ -0,0 +1,165 @@
++//! Slides, layouts, masters and media keep their ids from one save to the next.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use craft_pptx::style::PictureFill;
++use craft_pptx::{Layout, LayoutId, Master, MasterId, MediaId, MediaItem, Presentation, Shape, ShapeId, ShapeKind, SlideId};
++
++use super::common::{add_slide, deck, export, import, part, rewrite};
++
++fn picture(id: u32, media: u32) -> Shape {
++    let kind = ShapeKind::Picture { fill: PictureFill { media: MediaId(media), ..Default::default() } };
++    Shape { id: ShapeId(id), name: format!("Picture {id}"), kind, ..Default::default() }
++}
++
++fn media(p: &mut Presentation, bytes: &[u8]) -> u32 {
++    let id = p.alloc_id().unwrap();
++    p.media.push(MediaItem {
++        id: MediaId(id),
++        name: format!("{id}.png"),
++        content_type: "image/png".into(),
++        data: Arc::new(bytes.to_vec()),
++        link: None,
++    });
++    id
++}
++
++/// Two masters, three slides (the middle one on the second master) and a picture on each slide.
++fn full() -> Presentation {
++    let mut p = deck();
++    add_slide(&mut p);
++    add_slide(&mut p);
++    let (m, l) = (p.alloc_id().unwrap(), p.alloc_id().unwrap());
++    let layout = Layout { id: LayoutId(l), name: "Second".into(), ..Default::default() };
++    p.masters.push(Arc::new(Master { id: MasterId(m), name: "Brand".into(), layouts: vec![layout], ..Default::default() }));
++    Arc::make_mut(&mut p.slides[1]).layout = LayoutId(l);
++    for i in 0..3 {
++        let m = media(&mut p, format!("\u{89}PNG {i}").as_bytes());
++        let sh = p.alloc_id().unwrap();
++        Arc::make_mut(&mut p.slides[i]).shapes.push(picture(sh, m));
++    }
++    p
++}
++
++/// Everything a deck names by id: each slide with its layout, shapes and picture bytes.
++fn names(p: &Presentation) -> Vec<(u32, u32, Vec<(u32, u32)>)> {
++    let shapes = |s: &craft_pptx::Slide| {
++        s.shapes
++            .iter()
++            .map(|sh| match &sh.kind {
++                ShapeKind::Picture { fill } => (sh.id.0, fill.media.0),
++                _ => (sh.id.0, 0),
++            })
++            .collect()
++    };
++    p.slides.iter().map(|s| (s.id.0, s.layout.0, shapes(s))).collect()
++}
++
++fn masters(p: &Presentation) -> Vec<(u32, Vec<u32>)> {
++    p.masters.iter().map(|m| (m.id.0, m.layouts.iter().map(|l| l.id.0).collect())).collect()
++}
++
++fn bytes(p: &Presentation) -> HashMap<u32, Vec<u8>> {
++    p.media.iter().map(|m| (m.id.0, m.data.to_vec())).collect()
++}
++
++#[test]
++fn a_saved_deck_opens_with_the_ids_it_had() {
++    let p = full();
++    let q = import(&export(&p));
++    assert_eq!(names(&q), names(&p));
++    assert_eq!(masters(&q), masters(&p));
++    assert_eq!(bytes(&q), bytes(&p));
++    assert!(q.raw_ext.is_none(), "the list isn't kept as another program's");
++    assert!(q.validate().is_empty(), "{:?}", q.validate());
++}
++
++#[test]
++fn slides_keep_their_ids_when_others_are_added_removed_or_moved() {
++    // The deck as someone else already has it open.
++    let mut p = import(&export(&full()));
++    let before: Vec<SlideId> = p.slides.iter().map(|s| s.id).collect();
++    // From someone's own band of ids, as in a live session.
++    p.next_id = 900_000_000;
++    let added = add_slide(&mut p).id;
++    p.slides.remove(0);
++    p.slides.reverse();
++    let want: Vec<SlideId> = p.slides.iter().map(|s| s.id).collect();
++    assert_eq!(want, [added, before[2], before[1]]);
++    let q = import(&export(&p));
++    assert_eq!(q.slides.iter().map(|s| s.id).collect::<Vec<_>>(), want);
++    assert_eq!(names(&q), names(&p), "and so do their layouts and pictures");
++    assert_eq!(masters(&q), masters(&p));
++    assert!(q.next_id >= added.0, "new ids start past the kept ones");
++}
++
++#[test]
++fn a_new_shape_moves_no_other_id() {
++    // Without the list, slides were numbered after the highest shape id in the file.
++    let mut p = import(&export(&full()));
++    let (slides, layouts) = (p.slides.iter().map(|s| s.id).collect::<Vec<_>>(), masters(&p));
++    Arc::make_mut(&mut p.slides[0]).shapes.push(Shape { id: ShapeId(800_000_000), name: "Box".into(), ..Default::default() });
++    let q = import(&export(&p));
++    assert_eq!(q.slides.iter().map(|s| s.id).collect::<Vec<_>>(), slides);
++    assert_eq!(masters(&q), layouts);
++}
++
++#[test]
++fn a_file_without_the_list_opens_the_same_way_each_time_and_then_keeps_its_ids() {
++    let bare = |xml: &[u8]| {
++        let s = String::from_utf8(xml.to_vec()).unwrap();
++        let (a, b) = (s.find("<p:extLst>").unwrap(), s.find("</p:extLst>").unwrap() + "</p:extLst>".len());
++        format!("{}{}", &s[..a], &s[b..]).into_bytes()
++    };
++    let file = rewrite(&export(&full()), |n, d| Some(if n == "ppt/presentation.xml" { bare(d) } else { d.to_vec() }), &[]);
++    assert!(!part(&file, "ppt/presentation.xml").contains("urn:easi"));
++    let (a, b) = (import(&file), import(&file));
++    assert_eq!(names(&a), names(&b));
++    let saved = import(&export(&a));
++    assert_eq!(names(&saved), names(&b), "the other person's copy still names the same things");
++    assert_eq!(masters(&saved), masters(&b));
++}
++
++#[test]
++fn a_damaged_list_never_gives_one_id_twice() {
++    let bad = |xml: &[u8]| {
++        let mut s = String::from_utf8(xml.to_vec()).unwrap();
++        // Every part under one id, with an id past what a file keeps for shapes among them.
++        let from = s.find("<easi:ids").unwrap();
++        let tail = s.split_off(from);
++        let tail: String = tail
++            .split("val=\"")
++            .enumerate()
++            .map(
++                |(i, t)| {
++                    if i == 0 { t.to_string() } else { format!("val=\"{}{}", if i == 1 { "4294967295" } else { "77" }, &t[t.find('"').unwrap()..]) }
++                },
++            )
++            .collect();
++        (s + &tail).into_bytes()
++    };
++    let file = rewrite(&export(&full()), |n, d| Some(if n == "ppt/presentation.xml" { bad(d) } else { d.to_vec() }), &[]);
++    let q = import(&file);
++    assert!(q.validate().is_empty(), "{:?}", q.validate());
++    let mut ids: Vec<u32> = q.slides.iter().map(|s| s.id.0).chain(q.media.iter().map(|m| m.id.0)).collect();
++    ids.extend(masters(&q).into_iter().flat_map(|(m, l)| std::iter::once(m).chain(l)));
++    let n = ids.len();
++    ids.sort_unstable();
++    ids.dedup();
++    assert_eq!(ids.len(), n, "each id once");
++    assert!(q.next_id < 1 << 30);
++    assert_eq!(q.slides.len(), 3);
++}
++
++#[test]
++fn another_programs_extensions_stay_beside_the_list() {
++    let mut p = full();
++    p.raw_ext =
++        Some("<p:ext xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" uri=\"{EFAFB233-063F-42B5-8137-9DF3F51BA10A}\"/>".into());
++    let once = import(&export(&p));
++    let twice = export(&once);
++    let xml = part(&twice, "ppt/presentation.xml");
++    assert_eq!(xml.matches("urn:easi:slides:ids").count(), 1, "{xml}");
++    assert_eq!(xml.matches("{EFAFB233-063F-42B5-8137-9DF3F51BA10A}").count(), 1, "{xml}");
++}
+diff --git a/crates/pptx/tests/it/main.rs b/crates/pptx/tests/it/main.rs
+index d128b81..df5556a 100644
+--- a/crates/pptx/tests/it/main.rs
++++ b/crates/pptx/tests/it/main.rs
+@@ -4,6 +4,7 @@
+ mod common;
+ 
+ mod comments;
++mod ids;
+ mod notes;
+ mod read;
+ mod timing;

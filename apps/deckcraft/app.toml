@@ -20,5 +20,7 @@ commands = [
   "cargo test --quiet -p deckcraft-engine --lib collab",
   # easi-editors' shared crate for live editing (shared/easi-collab).
   "cargo test --quiet -p easi-collab",
+  # The ids a .pptx keeps, with our craft-libs patch, from the checkout prepare made.
+  "cargo test --quiet --manifest-path ../craft-libs/Cargo.toml -p craft-pptx",
 ]
 skip = []
