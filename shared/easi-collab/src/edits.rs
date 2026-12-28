@@ -12,6 +12,9 @@
 //! An editor that keeps "the latest numbered edit wins" per object converges: it applies the
 //! others' edits as they come, except to objects its own unnumbered edits changed (those come
 //! later in the order, so they win).
+//!
+//! It also follows whether the file holds what is in the document ([`Kept`]): after someone else's
+//! save, and after this editor's own, whose latest edits the room may number only after it.
 
 use std::collections::BTreeMap;
 
@@ -45,6 +48,9 @@ pub enum Request {
     Since { after: u64 },
     /// Every edit through `seq` is in the document (the host names it when it saves).
     Applied { seq: u64 },
+    /// The last save this editor sent holds every edit through `seq`: what was `Applied` then,
+    /// and the edits of its own that were numbered since, up to the first the save lacks.
+    Held { seq: u64 },
 }
 
 #[derive(Debug)]
@@ -61,6 +67,36 @@ struct Own {
     /// Sent on this connection (and not refused since).
     sent: bool,
     attempts: u32,
+}
+
+/// This editor's own last save, for whether the file holds the document.
+#[derive(Debug)]
+struct OwnSave {
+    /// It holds this editor's edits through this id.
+    ids: u64,
+    /// The document has an edit since that it lacks.
+    missed: bool,
+}
+
+/// This editor's own last save, until it is known through which edit it holds all.
+#[derive(Debug)]
+struct Following {
+    ids: u64,
+    through: u64,
+}
+
+/// What the file holds, as last saved, next to what the document holds.
+#[derive(Debug, Default)]
+struct Kept {
+    /// The last edit handed to the app.
+    top: u64,
+    /// The file holds every edit through here (the opened file, or someone else's save).
+    through: u64,
+    /// The last save was this editor's own.
+    own: Option<OwnSave>,
+    following: Option<Following>,
+    /// The document has something the room hasn't, so nobody else's save can hold it.
+    stray: bool,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +118,7 @@ pub(crate) struct Edits {
     asked: Option<(u64, Option<f64>)>,
     /// The hub no longer holds the edits this editor needs: the file must be opened again.
     resync: bool,
+    kept: Kept,
 }
 
 impl Edits {
@@ -105,6 +142,7 @@ impl Edits {
             Some(applied) => applied,
             None => {
                 self.applied = Some(from);
+                (self.kept.top, self.kept.through) = (from, from);
                 from
             }
         };
@@ -261,13 +299,115 @@ impl Edits {
     /// The edits to apply now. Only from here on does the host hear they are in the document: an
     /// editor busy with a drag takes them later, and a save meanwhile doesn't hold them.
     pub(crate) fn take(&mut self) -> Vec<Edit> {
-        if self.told != self.applied
-            && let Some(seq) = self.applied
-        {
+        if let Some(seq) = self.applied {
+            self.tell(seq);
+        }
+        self.take_untold()
+    }
+
+    /// [`Edits::take`] for an app that may not have them in the document at once: it says when
+    /// ([`Edits::tell`]).
+    pub(crate) fn take_untold(&mut self) -> Vec<Edit> {
+        let edits = std::mem::take(&mut self.ready);
+        for edit in &edits {
+            self.follow(edit);
+        }
+        self.settle();
+        edits
+    }
+
+    /// Tells the host that every edit through `seq` is in the document.
+    pub(crate) fn tell(&mut self, seq: u64) {
+        if self.told != Some(seq) {
             self.told = Some(seq);
             self.requests.push(Request::Applied { seq });
         }
-        std::mem::take(&mut self.ready)
+    }
+
+    /// An edit goes into the document: does the file hold it?
+    fn follow(&mut self, edit: &Edit) {
+        let kept = &mut self.kept;
+        let saved = |id: u64, own: &Option<OwnSave>| own.as_ref().is_some_and(|s| id <= s.ids);
+        match *edit {
+            Edit::Theirs { seq, .. } => {
+                kept.top = kept.top.max(seq);
+                if let Some(own) = &mut kept.own {
+                    own.missed = true;
+                }
+                self.stop_following();
+            }
+            Edit::Mine { id, seq } => {
+                kept.top = kept.top.max(seq);
+                if !saved(id, &kept.own)
+                    && let Some(own) = &mut kept.own
+                {
+                    own.missed = true;
+                }
+                match &mut kept.following {
+                    Some(f) if id <= f.ids && seq <= f.through + 1 => f.through = f.through.max(seq),
+                    _ => self.stop_following(),
+                }
+            }
+            Edit::Dropped { id } => kept.stray |= !saved(id, &kept.own),
+        }
+    }
+
+    /// Nothing after this can add to what the followed save holds.
+    fn stop_following(&mut self) {
+        if let Some(f) = self.kept.following.take() {
+            self.requests.push(Request::Held { seq: f.through });
+        }
+    }
+
+    /// Every edit in the followed save has its number.
+    fn settle(&mut self) {
+        if self.kept.following.as_ref().is_some_and(|f| self.own.iter().all(|o| o.id > f.ids)) {
+            self.stop_following();
+        }
+    }
+
+    /// This editor just sent a save that holds everything handed over and submitted so far.
+    pub(crate) fn own_saved(&mut self) {
+        let ids = self.next_id;
+        self.kept.own = Some(OwnSave { ids, missed: false });
+        self.kept.stray = false;
+        self.kept.following = Some(Following { ids, through: self.kept.top });
+        self.settle();
+    }
+
+    /// The last save this editor sent holds every edit through `seq` (an app that works that out
+    /// itself).
+    pub(crate) fn held(&mut self, seq: u64) {
+        self.kept.own = None;
+        self.kept.through = seq;
+        self.requests.push(Request::Held { seq });
+    }
+
+    /// Someone else saved the file, holding every edit through `through`.
+    pub(crate) fn others_saved(&mut self, through: u64) {
+        self.kept.own = None;
+        self.kept.through = through;
+    }
+
+    /// The document has a change that never goes to the room.
+    pub(crate) fn stray(&mut self) {
+        self.kept.stray = true;
+    }
+
+    pub(crate) fn saved_through(&self) -> u64 {
+        self.kept.through
+    }
+
+    /// Whether the file, as last saved, holds every edit in the document and every one of this
+    /// editor's on its way.
+    pub(crate) fn file_is_current(&self) -> bool {
+        let kept = &self.kept;
+        self.applied.is_some()
+            && !kept.stray
+            && match &kept.own {
+                Some(own) => !own.missed && self.own.iter().all(|o| o.id <= own.ids),
+                None => kept.top <= kept.through && self.own.is_empty(),
+            }
     }
 
     pub(crate) fn take_requests(&mut self) -> Vec<Request> {

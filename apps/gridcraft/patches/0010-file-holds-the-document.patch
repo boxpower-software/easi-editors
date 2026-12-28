@@ -1,0 +1,258 @@
+diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
+index e66bf04..969f40c 100644
+--- a/apps/gridcraft-web/src/host.rs
++++ b/apps/gridcraft-web/src/host.rs
+@@ -165,7 +165,11 @@ impl Bridge {
+     fn post_save(&self, save: SaveMessage<'_>) -> Result<(), String> {
+         let name = file_name(Some(save.name), "document");
+         let save = SaveMessage { name: &name, ..save };
++        let own_file = !save.export && !save.save_as;
+         self.save_target.post(save).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
++        if own_file {
++            easi_collab::sent_save();
++        }
+         self.saved.borrow_mut().push(name);
+         Ok(())
+     }
+diff --git a/crates/model/src/collab.rs b/crates/model/src/collab.rs
+index f3ad397..3c6dfed 100644
+--- a/crates/model/src/collab.rs
++++ b/crates/model/src/collab.rs
+@@ -239,6 +239,12 @@ impl Patch {
+         patch
+     }
+ 
++    /// Whether `a` and `b` agree on what a patch doesn't carry, other than what each person has
++    /// of their own: the macros. When they don't, a change is only in this person's copy.
++    pub fn same_unshared(a: &Workbook, b: &Workbook) -> bool {
++        a.vba_project == b.vba_project && a.macros == b.macros
++    }
++
+     /// The objects the patch changes.
+     pub fn keys(&self) -> HashSet<Key> {
+         let mut keys = HashSet::new();
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+index a44ae54..b862a47 100644
+--- a/crates/ui-egui/src/live_edit.rs
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -10,6 +10,9 @@
+ //! Nothing is shared or applied while an undo group is open on the workbook or a macro is paused
+ //! ([`gridcraft_engine::Session::live_doc`]): the others' edits wait, and this person's go when it
+ //! ends. A cell being typed into isn't in the workbook until it is entered, so it goes then.
++//!
++//! The workbook has no unsaved changes once the file holds all of it, whoever saved it
++//! ([`easi_collab::Live::file_is_current`]).
+ 
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+@@ -26,6 +29,23 @@ struct Shared {
+     shadow: Option<(u64, Arc<Workbook>)>,
+     /// What each of this person's unnumbered edits changes, by edit id.
+     pending: HashMap<u64, HashSet<Key>>,
++    /// The workbook marked saved, as of the last pass.
++    saved: Option<Arc<Workbook>>,
++    /// A workbook with a change of this person's that doesn't go to the room.
++    unshared: Option<Arc<Workbook>>,
++}
++
++impl Shared {
++    /// Sends what changed in the shared workbook up to `now`.
++    fn share(&mut self, now: &Arc<Workbook>, live: &mut easi_collab::Live) {
++        let Some((_, shadow)) = self.shadow.as_mut().filter(|(_, s)| !Arc::ptr_eq(s, now)) else { return };
++        for (payload, keys) in Patch::diff(shadow, now).encode() {
++            if let Some(id) = live.submit(payload) {
++                self.pending.insert(id, keys);
++            }
++        }
++        *shadow = now.clone();
++    }
+ }
+ 
+ thread_local! {
+@@ -53,18 +73,20 @@ pub fn sync(session: &mut Session, now: f64) {
+             let Some(uid) = live.session_doc().or_else(|| active.filter(|uid| live.is_session_doc(*uid))) else { return };
+             let Some(doc) = session.live_doc(uid) else { return };
+             if shared.shadow.as_ref().is_none_or(|(u, _)| *u != uid) {
+-                *shared = Shared { shadow: Some((uid, doc.wb.clone())), pending: HashMap::new() };
++                *shared = Shared { shadow: Some((uid, doc.wb.clone())), ..Shared::default() };
++                live.take_sent_save();
++                if doc.is_dirty() {
++                    live.stray();
++                }
+             }
+-            let Some((_, shadow)) = shared.shadow.as_mut() else { return };
+ 
+-            if !Arc::ptr_eq(shadow, &doc.wb) {
+-                for (payload, keys) in Patch::diff(shadow, &doc.wb).encode() {
+-                    if let Some(id) = live.submit(payload) {
+-                        shared.pending.insert(id, keys);
+-                    }
+-                }
+-                *shadow = doc.wb.clone();
++            // A save since the last pass: the workbook it holds goes first, then what came after.
++            let marked = shared.saved.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &doc.saved)) || Arc::ptr_eq(&doc.saved, &doc.wb);
++            if live.take_sent_save() && marked && active == Some(uid) {
++                shared.share(&doc.saved, live);
++                live.own_saved();
+             }
++            shared.share(&doc.wb, live);
+ 
+             let mut applied = false;
+             for edit in live.take_edits() {
+@@ -87,8 +109,16 @@ pub fn sync(session: &mut Session, now: f64) {
+                 }
+             }
+             if applied {
+-                *shadow = doc.wb.clone();
++                shared.shadow = Some((uid, doc.wb.clone()));
++            }
++            if doc.is_dirty() && live.file_is_current() && shared.unshared.as_ref().is_none_or(|w| !Arc::ptr_eq(w, &doc.wb)) {
++                if Patch::same_unshared(&doc.saved, &doc.wb) {
++                    doc.saved = doc.wb.clone();
++                } else {
++                    shared.unshared = Some(doc.wb.clone());
++                }
+             }
++            shared.saved = Some(doc.saved.clone());
+         });
+     });
+     easi_collab::post();
+@@ -203,4 +233,138 @@ mod tests {
+         assert!(patch.added.is_empty() && patch.removed.is_empty(), "the sheet isn't removed and added again: {}", sent[0]);
+         assert_eq!(patch.cells.len(), 1, "{}", sent[0]);
+     }
++
++    fn hub(event: &str, data: serde_json::Value) {
++        easi_collab::with(|live| live.apply(event, &data));
++    }
++
++    /// The room as `me`, with `you` in it and up.
++    fn join() {
++        let members = json!([{ "connectionId": "me" }, { "connectionId": "you" }]);
++        hub("joined", json!({ "connectionId": "me", "members": members, "presence": { "you": "{}" }, "seq": 0 }));
++    }
++
++    fn they_saved(through: u64) {
++        hub("saved", json!({ "versionId": 2, "throughSeq": through, "connectionId": "you" }));
++    }
++
++    /// What this pass sent: the ids of the edits, and through which edit its save holds all.
++    fn sent() -> (Vec<u64>, Vec<u64>) {
++        let (mut ids, mut held) = (Vec::new(), Vec::new());
++        for out in easi_collab::with(|live| live.take_outbox()) {
++            match out {
++                Out::Edits(Request::Submit { id, .. }) => ids.push(id),
++                Out::Edits(Request::Held { seq }) => held.push(seq),
++                _ => {}
++            }
++        }
++        (ids, held)
++    }
++
++    fn type_in(s: &mut Session, cell: &str, input: &str) {
++        s.execute("cell.set", json!({"cell": cell, "input": input})).unwrap_or_default();
++    }
++
++    /// Someone else types `n` into A1, as the room's edit `seq`.
++    fn they_type(s: &Session, n: f64, seq: u64) {
++        let base = s.doc().map(|d| (*d.wb).clone()).unwrap_or_default();
++        let mut theirs = base.clone();
++        std::sync::Arc::make_mut(&mut theirs.sheets[0]).cells.set(CellRef::new(0, 0), gridcraft_engine::model::Cell::value(Value::Number(n)));
++        let (payload, _) = gridcraft_engine::model::collab::Patch::diff(&base, &theirs).encode().remove(0);
++        hub("ops", json!({ "seq": seq, "connectionId": "you", "payload": payload }));
++    }
++
++    fn dirty(s: &Session) -> bool {
++        s.doc().is_ok_and(|d| d.is_dirty())
++    }
++
++    /// What a save to the page does (the web bridge's `sync`).
++    fn save(s: &mut Session) {
++        easi_collab::sent_save();
++        if let Ok(d) = s.doc_mut() {
++            d.saved = d.wb.clone();
++        }
++    }
++
++    fn joined() -> Session {
++        let mut s = Session::new();
++        s.new_workbook();
++        join();
++        sync(&mut s, 0.0);
++        sent();
++        assert!(!dirty(&s));
++        s
++    }
++
++    #[test]
++    fn someone_elses_save_leaves_nothing_unsaved_here() {
++        let mut s = joined();
++        type_in(&mut s, "B1", "=A1*2");
++        sync(&mut s, 0.1);
++        let (ids, _) = sent();
++        hub("submitted", json!({ "id": ids[0], "seq": 1 }));
++        they_type(&s, 21.0, 2);
++        sync(&mut s, 0.2);
++        they_saved(1);
++        sync(&mut s, 0.3);
++        assert!(dirty(&s), "their save hasn't edit 2");
++        they_saved(2);
++        sync(&mut s, 0.4);
++        assert!(!dirty(&s));
++        assert_eq!(value(&s, "B1"), Value::Number(42.0));
++        type_in(&mut s, "C1", "3");
++        sync(&mut s, 0.5);
++        they_saved(2);
++        sync(&mut s, 0.6);
++        assert!(dirty(&s), "C1 is on its way");
++    }
++
++    #[test]
++    fn a_change_that_isnt_shared_stays_unsaved_after_their_save() {
++        let mut s = joined();
++        if let Ok(d) = s.doc_mut() {
++            std::sync::Arc::make_mut(&mut d.wb).vba_project = Some(std::sync::Arc::new(vec![1]));
++        }
++        they_type(&s, 21.0, 1);
++        sync(&mut s, 0.1);
++        they_saved(1);
++        sync(&mut s, 0.2);
++        assert!(dirty(&s), "nobody else has the macros");
++        save(&mut s);
++        sync(&mut s, 0.3);
++        assert!(!dirty(&s));
++    }
++
++    #[test]
++    fn a_save_right_after_typing_holds_what_was_typed() {
++        let mut s = joined();
++        type_in(&mut s, "B1", "1");
++        save(&mut s);
++        type_in(&mut s, "B1", "2");
++        sync(&mut s, 0.1);
++        let (ids, held) = sent();
++        assert_eq!((ids.len(), held.len()), (2, 0), "the value in the file, then the one after it");
++        hub("submitted", json!({ "id": ids[0], "seq": 1 }));
++        hub("submitted", json!({ "id": ids[1], "seq": 2 }));
++        sync(&mut s, 0.2);
++        assert_eq!(sent().1, [1]);
++        assert!(dirty(&s), "typed after the save");
++        save(&mut s);
++        sync(&mut s, 0.3);
++        assert_eq!(sent().1, [2]);
++        assert!(!dirty(&s));
++    }
++
++    #[test]
++    fn looking_around_a_saved_workbook_is_no_save() {
++        let mut s = joined();
++        type_in(&mut s, "B1", "1");
++        save(&mut s);
++        sync(&mut s, 0.1);
++        sent();
++        s.execute("view.zoom", json!({"percent": 150})).unwrap_or_default();
++        sync(&mut s, 0.2);
++        assert_eq!(sent(), (vec![], vec![]));
++        assert!(!dirty(&s));
++    }
+ }

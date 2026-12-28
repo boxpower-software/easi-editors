@@ -1,0 +1,250 @@
+diff --git a/crates/engine/src/collab/room.rs b/crates/engine/src/collab/room.rs
+index 0e6556b..92d17e4 100644
+--- a/crates/engine/src/collab/room.rs
++++ b/crates/engine/src/collab/room.rs
+@@ -249,6 +249,11 @@ impl Room {
+         matches!(self.phase, Phase::Live)
+     }
+ 
++    /// The number of the last change the document holds.
++    pub fn last(&self) -> u64 {
++        self.last
++    }
++
+     /// The document as the room agrees on it.
+     pub fn base(&self) -> &Document {
+         &self.base
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 6aa65e1..104ea5a 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -227,6 +227,9 @@ impl WordApp {
+                 // The host page keeps the file under this name now, as a desktop save would.
+                 if self.services.host_save.is_some() {
+                     self.session.path = Some(std::path::PathBuf::from(&name));
++                    if !new_file {
++                        crate::live_edit::saved(&self.session);
++                    }
+                 }
+             }
+             // The browser's picker writes the file later (#1315): until it says how that went,
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+index b3d6d61..081c941 100644
+--- a/crates/ui-egui/src/live_edit.rs
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -10,6 +10,10 @@
+ //! While someone drags, composes with an input method, crops a picture or has a control's list
+ //! open, what they work on stays as it is: the others' changes wait, and theirs go when they are
+ //! done.
++//!
++//! The document has no unsaved changes once the file holds the last change it has, whoever saved
++//! it. A save often goes while this person's latest change is on its way or not sent yet; once
++//! the room's document is the one saved, the host hears through which message the file holds all.
+ 
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+@@ -31,12 +35,25 @@ struct Shared {
+     /// The document on screen as it was opened, by its id. The room starts from it, so what this
+     /// person changed before the room was there is theirs, to merge and send, not the room's.
+     opened: Option<(u64, Document)>,
++    /// The revision this person last saved, until the room's document is that one or can't be.
++    saved: Option<u64>,
+ }
+ 
+ thread_local! {
+     static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
+ }
+ 
++/// The document on screen was just handed to the page as the file's next version. The save wrote
++/// who saved it and when into it, without a new revision: that goes to the room now, or it would
++/// go with the next change and look like one nobody saved.
++pub fn saved(session: &wordcraft_engine::Session) {
++    SHARED.with(|shared| {
++        let shared = &mut *shared.borrow_mut();
++        shared.saved = Some(session.rev());
++        shared.compared = None;
++    });
++}
++
+ /// Whether what this person is doing mustn't be changed under their hands.
+ fn busy(app: &WordApp, ctx: &egui::Context) -> bool {
+     !app.canvas.ime_preedit.is_empty() || app.canvas.crop.is_some() || app.controls.popup_open() || ctx.input(|i| i.pointer.any_down())
+@@ -95,9 +112,10 @@ impl Shared {
+             let opened = self.opened.take().filter(|(d, _)| *d == doc);
+             let room = Room::new(&me, opened.as_ref().map_or(&app.session.doc, |(_, d)| d), at, ask, now);
+             *self = Shared { room: Some((doc, room)), opened, ..Shared::default() };
++            live.tell_applied(at.0);
+         }
+         let Some((_, room)) = &mut self.room else { return false };
+-        for edit in live.take_edits() {
++        for edit in live.take_edits_untold() {
+             match edit {
+                 Edit::Theirs { seq, payload } => room.receive(seq, &payload, now),
+                 Edit::Mine { id, seq } => {
+@@ -118,6 +136,23 @@ impl Shared {
+         if app.session.live_rebase(room) {
+             self.compared = None;
+         }
++        // Not while this copy waits for the others' document: it lacks what the room numbered
++        // meanwhile, and so would a save.
++        let through = live.applied().unwrap_or_default();
++        if room.is_live() {
++            live.tell_applied(through);
++        }
++        if let Some(rev) = self.saved {
++            if self.compared == Some(rev) {
++                if room.is_live() && !room.is_sending() {
++                    live.held(through);
++                    self.saved = None;
++                }
++            } else if app.session.rev() != rev {
++                // Changed before all of it was sent: the room never has just what was saved.
++                self.saved = None;
++            }
++        }
+         let changed = self.compared != Some(app.session.rev());
+         if changed && room.can_share(now) {
+             room.share(&app.session.doc, &app.session.sel.focus, now);
+@@ -128,7 +163,11 @@ impl Shared {
+                 self.sent.insert(id, payload);
+             }
+         }
+-        !room.is_live() || room.is_sending() || self.compared != Some(app.session.rev())
++        let sent = room.is_live() && !room.is_sending() && self.compared == Some(app.session.rev());
++        if sent && app.session.dirty && room.last() <= live.saved_through() {
++            app.session.dirty = false;
++        }
++        !room.is_live() || room.is_sending() || self.saved.is_some() || self.compared != Some(app.session.rev())
+     }
+ }
+ 
+@@ -266,4 +305,129 @@ mod tests {
+         assert_eq!(text(&a), "Oh Hello");
+         assert!(a.session.dirty, "there is something to save");
+     }
++
++    fn join(a: &mut WordApp) {
++        let members = json!([{ "connectionId": "me", "joinedAt": 1 }, { "connectionId": "you", "joinedAt": 2 }]);
++        hub("joined", json!({ "connectionId": "me", "members": members, "presence": { "you": "{}" }, "seq": 0 }));
++        sync_at(a, 0.0, false);
++        easi_collab::with(|live| live.take_outbox());
++        a.session.dirty = false;
++    }
++
++    fn they_saved(through: u64) {
++        hub("saved", json!({ "versionId": 2, "throughSeq": through, "connectionId": "you" }));
++    }
++
++    /// The messages this pass sent, and through which one its save holds all.
++    fn sent() -> (Vec<u64>, Vec<u64>) {
++        let (mut ids, mut held) = (Vec::new(), Vec::new());
++        for out in easi_collab::with(|live| live.take_outbox()) {
++            match out {
++                Out::Edits(Request::Submit { id, .. }) => ids.push(id),
++                Out::Edits(Request::Held { seq }) => held.push(seq),
++                _ => {}
++            }
++        }
++        (ids, held)
++    }
++
++    fn type_in(a: &mut WordApp, text: &str) {
++        a.run("text.insert", json!({ "text": text })).unwrap();
++    }
++
++    /// What a save to the page does (`commands.rs`).
++    fn save(a: &mut WordApp) {
++        a.session.dirty = false;
++        saved(&a.session);
++    }
++
++    #[test]
++    fn someone_elses_save_leaves_nothing_unsaved_here() {
++        let mut a = app("Hello");
++        join(&mut a);
++        let mut you = Room::new("you", &a.session.doc, (0, 0), false, 0.0);
++        let mut theirs = Session::new(a.session.doc.clone());
++        theirs.run("text.insert", &json!({ "text": "Oh " })).unwrap();
++        you.share(&theirs.doc, &theirs.sel.focus, 0.0);
++        hub("ops", json!({ "seq": 1, "connectionId": "you", "payload": you.take_out().remove(0) }));
++        sync_at(&mut a, 1.0, false);
++        sync_at(&mut a, 2.0, false);
++        assert!(a.session.dirty);
++        they_saved(1);
++        sync_at(&mut a, 3.0, false);
++        assert!(!a.session.dirty);
++
++        type_in(&mut a, "x");
++        sync_at(&mut a, 4.0, false);
++        they_saved(1);
++        sync_at(&mut a, 5.0, false);
++        assert!(a.session.dirty, "x is on its way");
++        hub("submitted", json!({ "id": sent().0[0], "seq": 2 }));
++        // A question numbered since is no change.
++        hub("ops", json!({ "seq": 3, "connectionId": "you", "payload": "qzz-1 0 1 {\"t\":\"need\",\"file\":\"none\"}" }));
++        sync_at(&mut a, 6.0, false);
++        assert!(a.session.dirty);
++        they_saved(2);
++        sync_at(&mut a, 7.0, false);
++        assert!(!a.session.dirty);
++    }
++
++    #[test]
++    fn a_save_while_typing_holds_what_was_typed() {
++        let mut a = app("Hello");
++        join(&mut a);
++        type_in(&mut a, "a");
++        sync_at(&mut a, 1.0, false);
++        type_in(&mut a, "b");
++        save(&mut a);
++        let (first, held) = sent();
++        assert_eq!((first.len(), held.len()), (1, 0));
++        hub("submitted", json!({ "id": first[0], "seq": 1 }));
++        sync_at(&mut a, 2.0, false);
++        let (second, held) = sent();
++        assert_eq!((second.len(), held.len()), (1, 0), "b goes next");
++        hub("submitted", json!({ "id": second[0], "seq": 2 }));
++        sync_at(&mut a, 3.0, false);
++        assert_eq!(sent().1, [2]);
++        assert!(!a.session.dirty);
++        save(&mut a);
++        sync_at(&mut a, 4.0, false);
++        assert!(!sync_at(&mut a, 5.0, false));
++        assert_eq!(sent().1, [2], "a save of what the room has is known at once");
++    }
++
++    #[test]
++    fn what_a_save_writes_into_the_document_goes_with_it() {
++        let mut a = app("Hello");
++        join(&mut a);
++        type_in(&mut a, "a");
++        sync_at(&mut a, 1.0, false);
++        hub("submitted", json!({ "id": sent().0[0], "seq": 1 }));
++        sync_at(&mut a, 2.0, false);
++        a.session.doc.core.last_modified_by = "Me".into();
++        save(&mut a);
++        assert!(sync_at(&mut a, 3.0, false), "looks again soon");
++        let (ids, held) = sent();
++        assert_eq!((ids.len(), held.len()), (1, 0));
++        hub("submitted", json!({ "id": ids[0], "seq": 2 }));
++        assert!(!sync_at(&mut a, 4.0, false));
++        assert_eq!(sent(), (vec![], vec![2]));
++        assert!(!a.session.dirty);
++    }
++
++    #[test]
++    fn a_save_doesnt_hold_what_was_typed_with_the_rest_of_it() {
++        let mut a = app("Hello");
++        join(&mut a);
++        type_in(&mut a, "a");
++        save(&mut a);
++        type_in(&mut a, "b");
++        sync_at(&mut a, 1.0, false);
++        let (ids, _) = sent();
++        assert_eq!(ids.len(), 1, "both in one change");
++        hub("submitted", json!({ "id": ids[0], "seq": 1 }));
++        sync_at(&mut a, 2.0, false);
++        assert!(sent().1.is_empty());
++        assert!(a.session.dirty);
++    }
+ }
