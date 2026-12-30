@@ -1,0 +1,346 @@
+diff --git a/apps/cadcraft-web/src/host.rs b/apps/cadcraft-web/src/host.rs
+index 4e190bb..1ae0dc3 100644
+--- a/apps/cadcraft-web/src/host.rs
++++ b/apps/cadcraft-web/src/host.rs
+@@ -139,7 +139,12 @@ impl Bridge {
+         if cadcraft_engine::cmd::file::delivering_export() {
+             return self.post_export(name, bytes);
+         }
+-        self.host.post_save(name, bytes, None, cadcraft_engine::cmd::file::delivering_save_as())
++        let save_as = cadcraft_engine::cmd::file::delivering_save_as();
++        self.host.post_save(name, bytes, None, save_as)?;
++        if !save_as {
++            easi_collab::sent_save();
++        }
++        Ok(())
+     }
+ 
+     /// EASI CAD: `cadcraft:save { name, bytes, saveAs: false, export: true }`, through the same
+diff --git a/crates/doc/src/collab.rs b/crates/doc/src/collab.rs
+index cc446d8..5ba7d55 100644
+--- a/crates/doc/src/collab.rs
++++ b/crates/doc/src/collab.rs
+@@ -21,6 +21,54 @@ use crate::{Block, DimStyle, Drawing, Entity, EntityStore, Handle, Layer, Layout
+ /// The largest edit sent at once: the room takes 256 KiB, and a bigger change goes as several.
+ pub const MAX_EDIT_BYTES: usize = 200 * 1024;
+ 
++/// Header variables that only remember what someone draws with: the current properties and styles,
++/// and the values tools were last given. Drawing sets them, so they aren't a change to save. The
++/// others (LTSCALE, the units…) say how the drawing looks.
++const DRAWN_WITH: [&str; 42] = [
++    "AFLAGS",
++    "CADCRAFT_LAYERP",
++    "CADCRAFT_REVCLOUDMAXARCLEN",
++    "CANNOSCALE",
++    "CECOLOR",
++    "CECOLOR_RGB",
++    "CELTSCALE",
++    "CELTYPE",
++    "CELWEIGHT",
++    "CHAMFERA",
++    "CHAMFERB",
++    "CHAMFERC",
++    "CHAMFERD",
++    "CHAMMODE",
++    "CIRCLERAD",
++    "CLAYER",
++    "CMLEADERSTYLE",
++    "CMLJUST",
++    "CMLSCALE",
++    "CMLSTYLE",
++    "CPLOTSTYLE",
++    "CTABLESTYLE",
++    "DIMSTYLE",
++    "DONUTID",
++    "DONUTOD",
++    "EDGEMODE",
++    "FILLETRAD",
++    "HPANG",
++    "HPNAME",
++    "HPORIGINMODE",
++    "HPSCALE",
++    "HPSEPARATE",
++    "INSNAME",
++    "OFFSETDIST",
++    "PLINEWID",
++    "POLYSIDES",
++    "REVCLOUDARCLEN",
++    "TEXTSIZE",
++    "TEXTSTYLE",
++    "THICKNESS",
++    "TRIMMODE",
++    "VIEWSIZE",
++];
++
+ /// An object an edit changes.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ pub enum Key {
+@@ -154,6 +202,38 @@ impl Patch {
+         patch
+     }
+ 
++    /// Whether `a` and `b` agree on everything an edit doesn't carry (see the module docs) and a
++    /// file holds. When they don't, a change is only in this person's copy.
++    pub fn same_unshared(a: &Drawing, b: &Drawing) -> bool {
++        let rest = |d: &Drawing| Drawing {
++            header: Default::default(),
++            layers: Default::default(),
++            linetypes: Default::default(),
++            text_styles: Default::default(),
++            dim_styles: Default::default(),
++            table_styles: Default::default(),
++            blocks: Default::default(),
++            model: EntityStore::new(),
++            layouts: Default::default(),
++            // Each copy's own, and what is never in a file.
++            handseed: 0,
++            reserved_handles: Default::default(),
++            hidden_objects: Default::default(),
++            ucs_previous: Vec::new(),
++            read_notes: Vec::new(),
++            skipped_records: Default::default(),
++            rasters: Default::default(),
++            proxy_layers: Vec::new(),
++            ..d.clone()
++        };
++        let header = |d: &Drawing| {
++            let mut header = d.header.clone();
++            header.vars.retain(|name, _| !DRAWN_WITH.contains(&name.as_str()));
++            header
++        };
++        header(a) == header(b) && rest(a) == rest(b)
++    }
++
+     /// Applies the edit to `doc`, leaving the objects `skip` names as they are.
+     pub fn apply(&self, doc: &mut Drawing, skip: &dyn Fn(&Key) -> bool) {
+         for entry in self.entries.iter().filter(|e| !skip(&e.key())) {
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+index e979803..7a7edd4 100644
+--- a/crates/ui-egui/src/live_edit.rs
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -10,6 +10,9 @@
+ //! Nothing is shared or applied while a command runs, or in the Block Editor or a reference edit:
+ //! the others' edits wait, and this person's go when the command ends. New handles come from a
+ //! band of this person's own ([`cadcraft_engine::DocState::live_band`]).
++//!
++//! The drawing has no unsaved changes once the file holds all of it, whoever saved it
++//! ([`easi_collab::Live::file_is_current`]).
+ 
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+@@ -26,6 +29,23 @@ struct Shared {
+     shadow: Option<(u64, Arc<Drawing>)>,
+     /// The objects each of this person's unnumbered edits changes, by edit id.
+     pending: HashMap<u64, HashSet<Key>>,
++    /// The drawing marked saved, as of the last pass.
++    saved: Option<Arc<Drawing>>,
++    /// A drawing with a change of this person's that doesn't go to the room.
++    unshared: Option<Arc<Drawing>>,
++}
++
++impl Shared {
++    /// Sends what changed in the shared drawing up to `now`.
++    fn share(&mut self, now: &Arc<Drawing>, live: &mut easi_collab::Live) {
++        let Some((_, shadow)) = self.shadow.as_mut().filter(|(_, s)| !Arc::ptr_eq(s, now)) else { return };
++        for (payload, keys) in Patch::diff(shadow, now).encode() {
++            if let Some(id) = live.submit(payload) {
++                self.pending.insert(id, keys);
++            }
++        }
++        *shadow = now.clone();
++    }
+ }
+ 
+ thread_local! {
+@@ -60,18 +80,20 @@ pub fn sync(session: &mut Session, now: f64) {
+                 if let Some(me) = live.me() {
+                     st.live_band(band(me));
+                 }
+-                *shared = Shared { shadow: Some((uid, st.doc.clone())), pending: HashMap::new() };
++                *shared = Shared { shadow: Some((uid, st.doc.clone())), ..Shared::default() };
++                live.take_sent_save();
++                if st.is_dirty() {
++                    live.stray();
++                }
+             }
+-            let Some((_, shadow)) = shared.shadow.as_mut() else { return };
+ 
+-            if !Arc::ptr_eq(shadow, &st.doc) {
+-                for (payload, keys) in Patch::diff(shadow, &st.doc).encode() {
+-                    if let Some(id) = live.submit(payload) {
+-                        shared.pending.insert(id, keys);
+-                    }
+-                }
+-                *shadow = st.doc.clone();
++            // A save since the last pass: the drawing it holds goes first, then what came after.
++            let marked = shared.saved.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &st.saved)) || Arc::ptr_eq(&st.saved, &st.doc);
++            if live.take_sent_save() && marked && active == Some(uid) {
++                shared.share(&st.saved, live);
++                live.own_saved();
+             }
++            shared.share(&st.doc, live);
+ 
+             let mut applied = false;
+             for edit in live.take_edits() {
+@@ -94,8 +116,16 @@ pub fn sync(session: &mut Session, now: f64) {
+                 }
+             }
+             if applied {
+-                *shadow = st.doc.clone();
++                shared.shadow = Some((uid, st.doc.clone()));
++            }
++            if st.is_dirty() && live.file_is_current() && shared.unshared.as_ref().is_none_or(|d| !Arc::ptr_eq(d, &st.doc)) {
++                if Patch::same_unshared(&st.saved, &st.doc) {
++                    st.saved = st.doc.clone();
++                } else {
++                    shared.unshared = Some(st.doc.clone());
++                }
+             }
++            shared.saved = Some(st.saved.clone());
+         });
+     });
+     easi_collab::post();
+@@ -184,4 +214,143 @@ mod tests {
+         assert_eq!(a % (1 << 36), 0);
+         assert!(a.max(b) + (1 << 36) < cadcraft_doc::HANDLE_LIMIT);
+     }
++
++    fn hub(event: &str, data: serde_json::Value) {
++        easi_collab::with(|live| live.apply(event, &data));
++    }
++
++    /// The room as `me`, with `you` in it and up.
++    fn join() {
++        let members = json!([{ "connectionId": "me" }, { "connectionId": "you" }]);
++        hub("joined", json!({ "connectionId": "me", "members": members, "presence": { "you": "{}" }, "seq": 0 }));
++    }
++
++    fn they_saved(through: u64) {
++        hub("saved", json!({ "versionId": 2, "throughSeq": through, "connectionId": "you" }));
++    }
++
++    /// What this pass sent: the ids of the edits, and through which edit its save holds all.
++    fn sent() -> (Vec<u64>, Vec<u64>) {
++        let (mut ids, mut held) = (Vec::new(), Vec::new());
++        for out in easi_collab::with(|live| live.take_outbox()) {
++            match out {
++                Out::Edits(Request::Submit { id, .. }) => ids.push(id),
++                Out::Edits(Request::Held { seq }) => held.push(seq),
++                _ => {}
++            }
++        }
++        (ids, held)
++    }
++
++    fn circle(s: &mut Session, r: &str) {
++        for part in ["CIRCLE", "5,5", r] {
++            s.cmdline(part).unwrap_or_default();
++        }
++        assert!(s.running.is_none());
++    }
++
++    /// Someone else's line, as the room's edit `seq`.
++    fn their_line(s: &Session, seq: u64) {
++        let before = s.doc().unwrap().clone();
++        let mut after = before.clone();
++        after.handseed = band("you") + seq;
++        after
++            .add(&cadcraft_doc::Space::Model, cadcraft_doc::Common::default(), cadcraft_doc::EntityKind::Line(cadcraft_doc::Line { a: Default::default(), b: cadcraft_geom::Vec3::new(1.0, 1.0, 0.0) }))
++            .unwrap_or_default();
++        let (payload, _) = cadcraft_doc::collab::Patch::diff(&before, &after).encode().remove(0);
++        hub("ops", json!({ "seq": seq, "connectionId": "you", "payload": payload }));
++    }
++
++    fn dirty(s: &Session) -> bool {
++        s.state().unwrap().is_dirty()
++    }
++
++    /// What a save to the page does ([`cadcraft_engine::cmd::file`]'s `commit_save`).
++    fn save(s: &mut Session) {
++        easi_collab::sent_save();
++        let st = s.state_mut().unwrap();
++        st.saved = st.drawing().clone();
++    }
++
++    fn joined() -> Session {
++        let mut s = Session::new();
++        let st = s.state_mut().unwrap();
++        st.saved = st.doc.clone();
++        join();
++        sync(&mut s, 0.0);
++        sent();
++        assert!(!dirty(&s));
++        s
++    }
++
++    #[test]
++    fn someone_elses_save_leaves_nothing_unsaved_here() {
++        let mut s = joined();
++        their_line(&s, 1);
++        sync(&mut s, 0.1);
++        assert!(dirty(&s));
++        they_saved(1);
++        sync(&mut s, 0.2);
++        assert!(!dirty(&s));
++
++        // This person's own, on its way when they save.
++        circle(&mut s, "2");
++        sync(&mut s, 0.3);
++        they_saved(1);
++        sync(&mut s, 0.4);
++        assert!(dirty(&s), "their save hasn't it");
++        let (ids, _) = sent();
++        hub("submitted", json!({ "id": ids[0], "seq": 2 }));
++        sync(&mut s, 0.5);
++        assert!(dirty(&s));
++        they_saved(2);
++        sync(&mut s, 0.6);
++        assert!(!dirty(&s));
++    }
++
++    #[test]
++    fn a_change_that_isnt_shared_stays_unsaved_after_their_save() {
++        let mut s = joined();
++        s.doc_mut().unwrap().header.set_str("PROJECTNAME", "Mine");
++        their_line(&s, 1);
++        sync(&mut s, 0.1);
++        they_saved(1);
++        sync(&mut s, 0.2);
++        assert!(dirty(&s), "nobody else has it");
++        save(&mut s);
++        sync(&mut s, 0.3);
++        assert!(!dirty(&s));
++    }
++
++    #[test]
++    fn a_save_right_after_drawing_holds_what_was_drawn() {
++        let mut s = joined();
++        circle(&mut s, "2");
++        save(&mut s);
++        circle(&mut s, "3");
++        sync(&mut s, 0.1);
++        let (ids, held) = sent();
++        assert_eq!((ids.len(), held.len()), (2, 0), "the circle in the file, then the one after it");
++        hub("submitted", json!({ "id": ids[0], "seq": 1 }));
++        hub("submitted", json!({ "id": ids[1], "seq": 2 }));
++        sync(&mut s, 0.2);
++        assert_eq!(sent().1, [1]);
++        assert!(dirty(&s), "drawn after the save");
++        save(&mut s);
++        sync(&mut s, 0.3);
++        assert_eq!(sent().1, [2]);
++        assert!(!dirty(&s));
++    }
++
++    #[test]
++    fn a_delivered_file_that_isnt_the_drawings_save_changes_nothing() {
++        let mut s = joined();
++        circle(&mut s, "2");
++        sync(&mut s, 0.1);
++        sent();
++        easi_collab::sent_save();
++        sync(&mut s, 0.2);
++        assert_eq!(sent(), (vec![], vec![]));
++        assert!(dirty(&s));
++    }
+ }

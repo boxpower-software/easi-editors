@@ -1,5 +1,5 @@
 //! The host side, in the browser: `<app>:collab` messages from the same-origin parent page in;
-//! `<app>:collab-presence`, `-submit`, `-since`, `-applied` and `-leave` out. Heard only from
+//! `<app>:collab-presence`, `-submit`, `-since`, `-applied`, `-held` and `-leave` out. Heard only from
 //! `?host=parent` framing (the parent window, this origin), as craft-web-host hears its own
 //! messages.
 
@@ -59,6 +59,11 @@ pub fn connect(app: &'static str, ctx: &egui::Context) {
     }
 }
 
+/// Runs the app again soon.
+pub(crate) fn repaint() {
+    HOST.with(|host| host.borrow().iter().for_each(|h| h.ctx.request_repaint()));
+}
+
 /// Applies what the host sent, in order.
 pub(crate) fn pump() {
     let arrived = INBOX.with(|inbox| std::mem::take(&mut *inbox.borrow_mut()));
@@ -67,7 +72,7 @@ pub(crate) fn pump() {
         (crate::due(&mut held, arrived), !held.is_empty())
     });
     if held {
-        HOST.with(|host| host.borrow().iter().for_each(|h| h.ctx.request_repaint()));
+        repaint();
     }
     if events.is_empty() {
         return;
@@ -80,8 +85,8 @@ pub(crate) fn pump() {
 }
 
 /// Posts what waits for the host: presence as `<app>:collab-presence { state }`; edits as
-/// `<app>:collab-submit { id, baseSeq, payload }`, `<app>:collab-since { afterSeq }` and
-/// `<app>:collab-applied { seq }`; leaving as `<app>:collab-leave { reason }`.
+/// `<app>:collab-submit { id, baseSeq, payload }`, `<app>:collab-since { afterSeq }`,
+/// `<app>:collab-applied { seq }` and `<app>:collab-held { seq }`; leaving as `<app>:collab-leave { reason }`.
 pub(crate) fn post_outbox() {
     let out = crate::with(crate::Live::take_outbox);
     if out.is_empty() {
@@ -113,6 +118,10 @@ pub(crate) fn post_outbox() {
                 }
                 crate::Out::Edits(crate::Request::Applied { seq }) => {
                     set("type", format!("{app}:collab-applied").into());
+                    set("seq", (seq as f64).into());
+                }
+                crate::Out::Edits(crate::Request::Held { seq }) => {
+                    set("type", format!("{app}:collab-held").into());
                     set("seq", (seq as f64).into());
                 }
                 crate::Out::Leave(reason) => {

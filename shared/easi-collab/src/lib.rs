@@ -43,7 +43,7 @@ pub fn connect(_app: &'static str, _ctx: &egui::Context) {}
 pub enum Out {
     /// `<app>:collab-presence { state }`.
     Presence(String),
-    /// `<app>:collab-submit`, `-since` or `-applied`.
+    /// `<app>:collab-submit`, `-since`, `-applied` or `-held`.
     Edits(Request),
     /// `<app>:collab-leave { reason }`: this editor works alone from now on ([`Live::leave`]).
     /// The host leaves the room and treats the file as not live.
@@ -160,6 +160,8 @@ pub struct Live {
     off: Option<&'static str>,
     /// `<app>:collab-leave` waits to be posted.
     leaving: bool,
+    /// The host was sent a save the app hasn't dealt with yet ([`Live::take_sent_save`]).
+    sent_save: bool,
 }
 
 impl Live {
@@ -230,6 +232,16 @@ impl Live {
                     self.presence.insert(id.to_owned(), Presence::parse(state));
                 }
             }
+            // Only from someone whose editor is up (it reports its pointer at once): a page that
+            // joins a room without a current save records the version it opened as one, but that
+            // file doesn't hold what is unsaved here.
+            "saved" => {
+                if let (Some(id), Some(through)) = (data.get("connectionId").and_then(Value::as_str), data.get("throughSeq").and_then(Value::as_u64))
+                    && self.presence.contains_key(id)
+                {
+                    self.edits.others_saved(through);
+                }
+            }
             _ => {
                 let me = self.me.clone();
                 self.edits.apply(event, data, me.as_deref());
@@ -283,6 +295,58 @@ impl Live {
     /// The edits ready to apply, in the room's order.
     pub fn take_edits(&mut self) -> Vec<Edit> {
         self.edits.take()
+    }
+
+    /// [`Live::take_edits`] for an app that may not have the edits in the document at once: the
+    /// host hears they are only from [`Live::tell_applied`].
+    pub fn take_edits_untold(&mut self) -> Vec<Edit> {
+        self.edits.take_untold()
+    }
+
+    /// Every edit through `seq` is in the document now.
+    pub fn tell_applied(&mut self, seq: u64) {
+        self.edits.tell(seq);
+    }
+
+    /// The web shell handed the host a save of the file itself (not an export or a Save As).
+    pub fn sent_save(&mut self) {
+        self.sent_save = self.is_live();
+    }
+
+    /// Whether a save was sent since the last call. The app then submits what the save holds, if
+    /// it hasn't, and calls [`Live::own_saved`] before it takes more edits.
+    pub fn take_sent_save(&mut self) -> bool {
+        std::mem::take(&mut self.sent_save)
+    }
+
+    /// The save this editor just sent holds every edit it took and submitted so far. The host
+    /// hears through which edit it holds all once the room has numbered them ([`Request::Held`]).
+    pub fn own_saved(&mut self) {
+        self.edits.own_saved();
+    }
+
+    /// The last save this editor sent holds every edit through `seq`, for an app that works it
+    /// out itself instead of [`Live::own_saved`].
+    pub fn held(&mut self, seq: u64) {
+        self.edits.held(seq);
+    }
+
+    /// The document has a change that never goes to the room (made before it was joined, or
+    /// refused): only this editor's own save holds it.
+    pub fn stray(&mut self) {
+        self.edits.stray();
+    }
+
+    /// The file holds every edit through this one: as opened, as someone else saved it, or as
+    /// [`Live::held`] said.
+    pub fn saved_through(&self) -> u64 {
+        self.edits.saved_through()
+    }
+
+    /// Whether the file, as last saved by anyone, holds every edit this editor took or submitted:
+    /// if the app has nothing else unsaved, the document has no unsaved changes.
+    pub fn file_is_current(&self) -> bool {
+        self.is_live() && self.edits.file_is_current()
     }
 
     /// Whether this editor has edits the room hasn't numbered yet.
@@ -369,6 +433,14 @@ pub fn with<R>(f: impl FnOnce(&mut Live) -> R) -> R {
 pub fn pump() {
     #[cfg(target_arch = "wasm32")]
     web::pump();
+}
+
+/// The web shell handed the host a save of the file itself: see [`Live::sent_save`]. The app runs
+/// again soon, to deal with it.
+pub fn sent_save() {
+    with(Live::sent_save);
+    #[cfg(target_arch = "wasm32")]
+    web::repaint();
 }
 
 /// Posts what waits for the host (presence, edits). [`Canvas::show`] calls it; an app that

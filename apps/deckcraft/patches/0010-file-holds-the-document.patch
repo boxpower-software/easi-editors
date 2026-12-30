@@ -1,0 +1,213 @@
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index c2f3382..d4da86d 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -530,7 +530,11 @@ impl SlideApp {
+         let saved = save_bytes(&d.doc, format_for_path(&name)).map_err(|e| e.to_string()).and_then(|bytes| {
+             let host = self.services.host_save.as_mut().ok_or("no page to save to")?;
+             host(&name, &bytes, save_as).map_err(|e| format!("Couldn't save {name}: {e}"))?;
+-            mark_saved(&mut self.session, Some(name.clone())).map_err(|e| e.to_string())
++            mark_saved(&mut self.session, Some(name.clone())).map_err(|e| e.to_string())?;
++            if !save_as {
++                easi_collab::sent_save();
++            }
++            Ok(())
+         });
+         match saved {
+             Ok(()) => {
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+index af3f0d3..2a3f227 100644
+--- a/crates/ui-egui/src/live_edit.rs
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -11,6 +11,9 @@
+ //! Nothing is shared or applied during a pointer drag, an input method's composition or a
+ //! Compare ([`deckcraft_engine::Session::live_doc`]): the others' edits wait, and this person's
+ //! go when it ends. New ids come from this person's own band ([`collab::band`]).
++//!
++//! The presentation has no unsaved changes once the file holds all of it, whoever saved it
++//! ([`easi_collab::Live::file_is_current`]).
+ 
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+@@ -36,6 +39,21 @@ struct Shared {
+     arriving: Arriving,
+     /// This person's band of new ids.
+     band: Option<(u32, u32)>,
++    /// The presentation marked saved, as of the last pass.
++    saved: Option<Arc<Presentation>>,
++}
++
++impl Shared {
++    /// Sends what changed in the shared presentation up to `now`.
++    fn share(&mut self, now: &Arc<Presentation>, live: &mut easi_collab::Live) {
++        let Some((_, shadow)) = self.shadow.as_mut().filter(|(_, s)| !Arc::ptr_eq(s, now)) else { return };
++        for (payload, keys) in Patch::diff(shadow, now).encode() {
++            if let Some(id) = live.submit(payload) {
++                self.pending.insert(id, keys);
++            }
++        }
++        *shadow = now.clone();
++    }
+ }
+ 
+ thread_local! {
+@@ -61,19 +79,26 @@ pub fn sync(session: &mut Session, now: f64) -> bool {
+             shared.band = Some(band);
+             if shared.shadow.as_ref().is_none_or(|(u, _)| *u != uid) {
+                 *shared = Shared { shadow: Some((uid, st.doc.clone())), band: Some(band), ..Shared::default() };
++                live.take_sent_save();
++                if st.is_dirty() {
++                    live.stray();
++                }
++            }
++
++            // A save since the last pass: the presentation it holds goes first, then what came
++            // after.
++            let marked = shared.saved.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &st.saved_doc)) || Arc::ptr_eq(&st.saved_doc, &st.doc);
++            if live.take_sent_save() && marked && active == Some(uid) {
++                shared.share(&st.saved_doc, live);
++                shared.shared_at = now;
++                live.own_saved();
+             }
+-            let Some((_, shadow)) = shared.shadow.as_mut() else { return false };
+ 
+             let edits = live.take_edits();
+             let theirs = edits.iter().any(|e| matches!(e, Edit::Theirs { .. }));
+-            let changed = !Arc::ptr_eq(shadow, &st.doc);
++            let changed = shared.shadow.as_ref().is_none_or(|(_, s)| !Arc::ptr_eq(s, &st.doc));
+             if changed && (theirs || now - shared.shared_at >= SHARE_EVERY || now < shared.shared_at) {
+-                for (payload, keys) in Patch::diff(shadow, &st.doc).encode() {
+-                    if let Some(id) = live.submit(payload) {
+-                        shared.pending.insert(id, keys);
+-                    }
+-                }
+-                *shadow = st.doc.clone();
++                shared.share(&st.doc, live);
+                 shared.shared_at = now;
+             }
+ 
+@@ -99,9 +124,15 @@ pub fn sync(session: &mut Session, now: f64) -> bool {
+                 }
+             }
+             if applied {
+-                *shadow = st.doc.clone();
++                shared.shadow = Some((uid, st.doc.clone()));
++            }
++            let waiting = shared.shadow.as_ref().is_some_and(|(_, s)| !Arc::ptr_eq(s, &st.doc));
++            // Every part of a presentation goes to the room, so nothing else can be unsaved.
++            if !waiting && st.is_dirty() && live.file_is_current() {
++                st.saved_doc = st.doc.clone();
+             }
+-            !Arc::ptr_eq(shadow, &st.doc)
++            shared.saved = Some(st.saved_doc.clone());
++            waiting
+         })
+     });
+     easi_collab::post();
+@@ -199,4 +230,106 @@ mod tests {
+         assert_eq!(sent.len(), 1);
+         assert!(sent[0].contains("Hello"), "{}", sent[0]);
+     }
++
++    fn hub(event: &str, data: serde_json::Value) {
++        easi_collab::with(|live| live.apply(event, &data));
++    }
++
++    /// The room as `me`, with `you` in it and up.
++    fn join() {
++        let members = json!([{ "connectionId": "me" }, { "connectionId": "you" }]);
++        hub("joined", json!({ "connectionId": "me", "members": members, "presence": { "you": "{}" }, "seq": 0 }));
++    }
++
++    fn they_saved(through: u64) {
++        hub("saved", json!({ "versionId": 2, "throughSeq": through, "connectionId": "you" }));
++    }
++
++    /// What this pass sent: the ids of the edits, and through which edit its save holds all.
++    fn sent() -> (Vec<u64>, Vec<u64>) {
++        let (mut ids, mut held) = (Vec::new(), Vec::new());
++        for out in easi_collab::with(|live| live.take_outbox()) {
++            match out {
++                Out::Edits(Request::Submit { id, .. }) => ids.push(id),
++                Out::Edits(Request::Held { seq }) => held.push(seq),
++                _ => {}
++            }
++        }
++        (ids, held)
++    }
++
++    /// Someone else adds a slide, as the room's edit `seq`.
++    fn their_slide(s: &Session, seq: u64) {
++        let base = s.active().map(|d| (*d.doc).clone()).unwrap_or_default();
++        let mut theirs = base.clone();
++        let mut slide = (*theirs.slides[0]).clone();
++        slide.id = SlideId(9_000_000 + seq as u32);
++        theirs.slides.push(std::sync::Arc::new(slide));
++        let (payload, _) = Patch::diff(&base, &theirs).encode().remove(0);
++        hub("ops", json!({ "seq": seq, "connectionId": "you", "payload": payload }));
++    }
++
++    fn dirty(s: &Session) -> bool {
++        s.active().is_some_and(|d| d.is_dirty())
++    }
++
++    /// What a save to the page does (`save_to_host`).
++    fn save(s: &mut Session) {
++        deckcraft_engine::cmd::file::mark_saved(s, None).unwrap();
++        easi_collab::sent_save();
++    }
++
++    fn joined() -> Session {
++        let mut s = Session::with_new();
++        join();
++        sync(&mut s, 0.0);
++        sent();
++        assert!(!dirty(&s));
++        s
++    }
++
++    #[test]
++    fn someone_elses_save_leaves_nothing_unsaved_here() {
++        let mut s = joined();
++        their_slide(&s, 1);
++        sync(&mut s, 1.0);
++        assert!(dirty(&s));
++        they_saved(1);
++        sync(&mut s, 2.0);
++        assert!(!dirty(&s));
++
++        s.execute("slide.new", &json!({})).unwrap_or_default();
++        they_saved(1);
++        assert!(!sync(&mut s, 2.0 + SHARE_EVERY / 3.0) || dirty(&s));
++        sync(&mut s, 3.0);
++        assert!(dirty(&s), "the new slide is on its way");
++        let (ids, _) = sent();
++        hub("submitted", json!({ "id": ids[0], "seq": 2 }));
++        they_saved(2);
++        sync(&mut s, 4.0);
++        assert!(!dirty(&s));
++    }
++
++    #[test]
++    fn a_save_right_after_a_change_holds_it() {
++        let mut s = joined();
++        s.execute("slide.new", &json!({})).unwrap_or_default();
++        save(&mut s);
++        s.execute("slide.new", &json!({})).unwrap_or_default();
++        sync(&mut s, 1.0);
++        let (first, held) = sent();
++        assert_eq!((first.len(), held.len()), (1, 0), "the slide in the file");
++        sync(&mut s, 2.0);
++        let (second, _) = sent();
++        assert_eq!(second.len(), 1, "then the one after it");
++        hub("submitted", json!({ "id": first[0], "seq": 1 }));
++        hub("submitted", json!({ "id": second[0], "seq": 2 }));
++        sync(&mut s, 3.0);
++        assert_eq!(sent().1, [1]);
++        assert!(dirty(&s), "changed after the save");
++        save(&mut s);
++        sync(&mut s, 4.0);
++        assert_eq!(sent().1, [2]);
++        assert!(!dirty(&s));
++    }
+ }

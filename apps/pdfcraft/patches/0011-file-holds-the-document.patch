@@ -1,0 +1,194 @@
+diff --git a/apps/pdfcraft-web/src/main.rs b/apps/pdfcraft-web/src/main.rs
+index 20f3a9d..751b41b 100644
+--- a/apps/pdfcraft-web/src/main.rs
++++ b/apps/pdfcraft-web/src/main.rs
+@@ -236,7 +236,13 @@ mod host {
+ 
+         pub fn save_fn(&self) -> pdfcraft_ui_egui::HostSaveFn {
+             let host = self.host.clone();
+-            Box::new(move |name, bytes, save_as| host.post_save(name, bytes, None, save_as))
++            Box::new(move |name, bytes, save_as| {
++                host.post_save(name, bytes, None, save_as)?;
++                if !save_as {
++                    easi_collab::sent_save();
++                }
++                Ok(())
++            })
+         }
+ 
+         /// Hear `pdfcraft:name` from the same-origin parent (`?host=parent` only) and queue it for
+diff --git a/crates/engine/src/collab.rs b/crates/engine/src/collab.rs
+index 08c955e..1e01da2 100644
+--- a/crates/engine/src/collab.rs
++++ b/crates/engine/src/collab.rs
+@@ -1342,6 +1342,20 @@ impl Session {
+         self.get(id).is_some_and(|d| d.live_edit.as_ref().is_some_and(|l| l.shown_generation != d.generation || !l.unsent.is_empty()))
+     }
+ 
++    /// The file, as someone saved it, holds every edit the room numbered: document `id` has no
++    /// unsaved changes, unless one of this person's is still on its way.
++    pub fn live_file_is_current(&mut self, id: DocId) {
++        if self.live_changed(id) {
++            return;
++        }
++        if let Ok(doc) = self.doc_mut(id)
++            && doc.live_edit.as_ref().is_some_and(|l| l.pending.is_empty() && !l.behind)
++            && doc.editor.as_ref().is_some_and(|e| !e.unsaved_file)
++        {
++            doc.dirty = false;
++        }
++    }
++
+     /// Hands this person's changes since the last call to `submit`, as edits for the room; it
+     /// returns the id each was given.
+     pub fn live_share(&mut self, id: DocId, submit: &mut dyn FnMut(String) -> Option<u64>) {
+diff --git a/crates/ui-egui/src/editing/save.rs b/crates/ui-egui/src/editing/save.rs
+index 3ebc086..7514bd7 100644
+--- a/crates/ui-egui/src/editing/save.rs
++++ b/crates/ui-egui/src/editing/save.rs
+@@ -576,6 +576,7 @@ impl PdfCraftApp {
+     fn finish_save(&mut self, ctx: &egui::Context, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> bool {
+         match self.session.mark_saved(id, bytes, path) {
+             Ok(()) => {
++                self.live_saved(id);
+                 self.forget_recovery(id);
+                 self.placed_signatures.remove(&id);
+                 // The tab in use: `sync_views` brings any other tab of the document up to date.
+diff --git a/crates/ui-egui/src/live_edit.rs b/crates/ui-egui/src/live_edit.rs
+index 5379e95..80e1ee0 100644
+--- a/crates/ui-egui/src/live_edit.rs
++++ b/crates/ui-egui/src/live_edit.rs
+@@ -12,6 +12,9 @@
+ //! edit that reached this copy, waiting or not.
+ //!
+ //! A big document is read again after each round of edits, so they go in as often as that takes.
++//!
++//! The document has no unsaved changes once the file holds all of it, whoever saved it
++//! ([`easi_collab::Live::file_is_current`]).
+ 
+ use pdfcraft_engine::DocId;
+ use pdfcraft_engine::collab::{LiveEdit, band};
+@@ -65,6 +68,17 @@ impl PdfCraftApp {
+         self.live_pass(ctx, true);
+     }
+ 
++    /// Document `id` was written and is marked saved: what the save itself added to it goes to the
++    /// room now, so it counts as in the file, unlike anything after.
++    pub(crate) fn live_saved(&mut self, id: DocId) {
++        if self.live_edit.doc != Some(id) || !easi_collab::with(|live| live.take_sent_save()) {
++            return;
++        }
++        self.session.live_share(id, &mut submit);
++        easi_collab::with(|live| live.own_saved());
++        easi_collab::post();
++    }
++
+     fn live_pass(&mut self, ctx: &egui::Context, all: bool) {
+         let now = ctx.input(|i| i.time);
+         let active = self.active.and_then(|i| self.views.get(i)).map(|v| v.id);
+@@ -83,6 +97,8 @@ impl PdfCraftApp {
+                 return None;
+             }
+             live.tick(now);
++            // One of the shared document was dealt with at once ([`Self::live_saved`]).
++            live.take_sent_save();
+             let doc = live.session_doc().map(DocId).or_else(|| active.filter(|id| live.is_session_doc(id.0)))?;
+             let me = live.me()?.to_owned();
+             let since = live.members().iter().find(|m| m.connection_id == me).map_or(i64::MAX, |m| m.joined_at);
+@@ -138,6 +154,9 @@ impl PdfCraftApp {
+                 self.live_edit.share_took = started.elapsed().as_secs_f64();
+             }
+         }
++        if self.live_edit.waiting.is_empty() && self.session.get(id).is_some_and(|d| d.dirty) && easi_collab::with(|live| live.file_is_current()) {
++            self.session.live_file_is_current(id);
++        }
+         easi_collab::post();
+         if self.session.live_changed(id) || !self.live_edit.waiting.is_empty() {
+             let wait = SHARE_EVERY.max(self.live_edit.share_took.max(self.live_edit.receive_took) * REST);
+diff --git a/crates/ui-egui/src/live_edit_tests.rs b/crates/ui-egui/src/live_edit_tests.rs
+index 690b5ec..80872ff 100644
+--- a/crates/ui-egui/src/live_edit_tests.rs
++++ b/crates/ui-egui/src/live_edit_tests.rs
+@@ -258,3 +258,82 @@ fn a_pdf_opened_with_its_password_leaves_live_editing() {
+     me.frame();
+     assert_eq!(me.app.views[0].page_count(), pages, "and nothing comes from it");
+ }
++
++impl Me {
++    fn dirty(&self) -> bool {
++        self.app.session.get(self.id).unwrap().dirty
++    }
++
++    /// What a save to the page does (`save_doc_to`).
++    fn save(&mut self) {
++        let ctx = self.ctx.clone();
++        self.app.live_flush(&ctx, self.id);
++        let bytes = self.app.session.save_bytes(self.id).unwrap();
++        easi_collab::with(|live| live.sent_save());
++        self.app.session.mark_saved(self.id, bytes, None).unwrap();
++        self.app.live_saved(self.id);
++    }
++}
++
++fn they_saved(through: u64) {
++    let saved = json!({ "versionId": 2, "throughSeq": through, "connectionId": "you" });
++    easi_collab::with(|live| {
++        live.apply("presence", &json!({ "connectionId": "you", "state": "{}" }));
++        live.apply("saved", &saved);
++    });
++}
++
++/// The ids of the edits sent, and through which edit a save holds all.
++fn ids_and_held() -> (Vec<u64>, Vec<u64>) {
++    let (mut ids, mut held) = (Vec::new(), Vec::new());
++    for out in easi_collab::with(|live| live.take_outbox()) {
++        match out {
++            Out::Edits(Request::Submit { id, .. }) => ids.push(id),
++            Out::Edits(Request::Held { seq }) => held.push(seq),
++            _ => {}
++        }
++    }
++    (ids, held)
++}
++
++#[test]
++fn someone_elses_save_leaves_nothing_unsaved_here() {
++    let mut me = Me::joined();
++    me.apply(blank(0));
++    me.app.live_flush(&me.ctx.clone(), me.id);
++    let (ids, _) = ids_and_held();
++    they_saved(0);
++    me.frame();
++    assert!(me.dirty(), "this person's page is on its way");
++    for (i, id) in ids.iter().enumerate() {
++        easi_collab::with(|live| live.apply("submitted", &json!({ "id": id, "seq": i + 1 })));
++    }
++    me.frame();
++    assert!(me.dirty(), "numbered after their save");
++    they_saved(ids.len() as u64);
++    me.frame();
++    assert!(!me.dirty());
++}
++
++#[test]
++fn a_save_right_after_a_change_holds_it_and_what_the_save_wrote() {
++    let mut me = Me::joined();
++    me.apply(blank(0));
++    me.save();
++    let (ids, held) = ids_and_held();
++    assert!(!ids.is_empty() && held.is_empty());
++    for (i, id) in ids.iter().enumerate() {
++        easi_collab::with(|live| live.apply("submitted", &json!({ "id": id, "seq": i + 1 })));
++    }
++    let more = me.frame();
++    assert!(more.is_empty(), "the save left nothing to send");
++    assert!(!me.dirty());
++    // `frame` takes the outbox: ask again through a second save.
++    me.save();
++    let (ids, held) = ids_and_held();
++    let next = held.first().copied();
++    assert!(ids.is_empty() && next.is_some_and(|n| n >= 1), "{ids:?} {held:?}");
++    me.apply(blank(0));
++    me.frame();
++    assert!(me.dirty());
++}

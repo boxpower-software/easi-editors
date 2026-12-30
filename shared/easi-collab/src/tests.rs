@@ -322,3 +322,172 @@ fn leaving_tells_the_host_once_and_ignores_the_room_after() {
     live.report(Some([3.0, 4.0]), "model", 1.0);
     assert!(live.take_outbox().is_empty());
 }
+
+/// `b`'s editor, live at `from`, with `a` in the room and up.
+fn live_with_a(from: u64) -> Live {
+    let mut live = joined_at(from, None);
+    live.apply("presence", &json!({ "connectionId": "a", "state": "{}" }));
+    live.take_edits();
+    requests(&mut live);
+    live
+}
+
+fn saved_by(who: &str, through: u64) -> Value {
+    json!({ "versionId": 7, "throughSeq": through, "connectionId": who, "userId": "1", "name": "Al", "at": 1 })
+}
+
+fn held(live: &mut Live) -> Vec<u64> {
+    requests(live).into_iter().filter_map(|r| if let Request::Held { seq } = r { Some(seq) } else { None }).collect()
+}
+
+#[test]
+fn someone_elses_save_holds_the_edits_through_the_one_it_names() {
+    let mut live = live_with_a(3);
+    assert!(live.file_is_current(), "as opened");
+    live.apply("ops", &op(4, "a", "four"));
+    assert!(live.file_is_current(), "not in the document yet");
+    live.take_edits();
+    assert!(!live.file_is_current());
+    live.apply("saved", &saved_by("a", 3));
+    assert!(!live.file_is_current(), "their save was made before it");
+    live.apply("saved", &saved_by("a", 4));
+    assert!(live.file_is_current());
+    live.apply("ops", &op(5, "a", "five"));
+    live.take_edits();
+    assert!(!live.file_is_current(), "an edit since");
+}
+
+#[test]
+fn someone_elses_save_doesnt_hold_an_edit_still_on_its_way() {
+    let mut live = live_with_a(0);
+    let id = live.submit("mine".into()).unwrap();
+    live.apply("saved", &saved_by("a", 0));
+    assert!(!live.file_is_current());
+    live.apply("submitted", &json!({ "id": id, "seq": 1 }));
+    live.take_edits();
+    assert!(!live.file_is_current(), "numbered after their save");
+    live.apply("saved", &saved_by("a", 1));
+    assert!(live.file_is_current());
+}
+
+#[test]
+fn a_save_that_is_ahead_of_this_editor_holds_all_it_has() {
+    let mut live = live_with_a(0);
+    live.apply("ops", &op(1, "a", "one"));
+    live.apply("ops", &op(2, "a", "two"));
+    live.apply("saved", &saved_by("a", 2));
+    assert!(live.file_is_current(), "nothing here is unsaved");
+    live.take_edits();
+    assert!(live.file_is_current());
+}
+
+#[test]
+fn a_page_recording_the_version_it_opened_is_no_save() {
+    let mut live = live_with_a(0);
+    live.apply("ops", &op(1, "a", "one"));
+    live.take_edits();
+    live.apply("memberJoined", &member("c", "3", "Cy", 30));
+    live.apply("saved", &saved_by("c", 1));
+    assert!(!live.file_is_current(), "their editor isn't up yet");
+    live.apply("presence", &json!({ "connectionId": "c", "state": "{}" }));
+    live.apply("saved", &saved_by("c", 1));
+    assert!(live.file_is_current());
+}
+
+#[test]
+fn an_own_save_right_after_typing_holds_what_was_typed() {
+    let mut live = live_with_a(3);
+    let (one, two) = (live.submit("one".into()).unwrap(), live.submit("two".into()).unwrap());
+    live.own_saved();
+    assert!(live.file_is_current());
+    assert!(held(&mut live).is_empty(), "not numbered yet");
+    live.apply("submitted", &json!({ "id": one, "seq": 4 }));
+    live.take_edits();
+    assert!(live.file_is_current());
+    assert!(held(&mut live).is_empty(), "one is on its way");
+    live.apply("submitted", &json!({ "id": two, "seq": 5 }));
+    live.take_edits();
+    assert!(live.file_is_current());
+    assert_eq!(held(&mut live), [5], "said once");
+    live.submit("three".into()).unwrap();
+    assert!(!live.file_is_current(), "typed since");
+}
+
+#[test]
+fn an_own_save_doesnt_hold_someone_elses_edit_numbered_before_its_last() {
+    let mut live = live_with_a(0);
+    let id = live.submit("mine".into()).unwrap();
+    live.own_saved();
+    live.apply("submitted", &json!({ "id": id, "seq": 2 }));
+    live.apply("ops", &op(1, "a", "theirs"));
+    live.take_edits();
+    assert_eq!(held(&mut live), [0], "not 1, so not 2 either");
+    assert!(!live.file_is_current(), "theirs isn't in the file");
+    live.apply("saved", &saved_by("a", 2));
+    assert!(live.file_is_current());
+}
+
+#[test]
+fn an_edit_waiting_when_the_save_went_isnt_in_it() {
+    let mut live = live_with_a(0);
+    live.apply("ops", &op(1, "a", "theirs"));
+    live.own_saved();
+    assert_eq!(held(&mut live), [0]);
+    live.take_edits();
+    assert!(!live.file_is_current());
+}
+
+#[test]
+fn what_was_typed_after_the_save_isnt_held() {
+    let mut live = live_with_a(0);
+    let one = live.submit("one".into()).unwrap();
+    live.own_saved();
+    let two = live.submit("two".into()).unwrap();
+    live.apply("submitted", &json!({ "id": one, "seq": 1 }));
+    live.apply("submitted", &json!({ "id": two, "seq": 2 }));
+    live.take_edits();
+    assert_eq!(held(&mut live), [1]);
+    assert!(!live.file_is_current());
+    live.own_saved();
+    assert_eq!(held(&mut live), [2], "all numbered already: said at once");
+    assert!(live.file_is_current());
+}
+
+#[test]
+fn only_an_own_save_holds_what_the_room_never_got() {
+    let mut live = live_with_a(0);
+    let id = live.submit("too big".into()).unwrap();
+    for _ in 0..3 {
+        live.apply("submitFailed", &json!({ "id": id }));
+    }
+    live.take_edits();
+    live.apply("saved", &saved_by("a", 0));
+    assert!(!live.file_is_current());
+    live.own_saved();
+    assert!(live.file_is_current());
+    live.stray();
+    live.apply("saved", &saved_by("a", 0));
+    assert!(!live.file_is_current());
+}
+
+#[test]
+fn a_sent_save_is_dealt_with_once_and_only_in_a_room() {
+    let mut live = Live::default();
+    live.sent_save();
+    assert!(!live.take_sent_save());
+    let mut live = live_with_a(0);
+    live.sent_save();
+    assert!(live.take_sent_save());
+    assert!(!live.take_sent_save());
+}
+
+#[test]
+fn the_app_can_say_later_what_is_in_the_document() {
+    let mut live = live_with_a(0);
+    live.apply("ops", &op(1, "a", "one"));
+    assert_eq!(live.take_edits_untold(), [theirs(1, "one")]);
+    assert_eq!(requests(&mut live), []);
+    live.tell_applied(1);
+    live.tell_applied(1);
+    assert_eq!(requests(&mut live), [Request::Applied { seq: 1 }]);
+}
