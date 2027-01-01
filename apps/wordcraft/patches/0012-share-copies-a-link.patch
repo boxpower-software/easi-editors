@@ -1,0 +1,66 @@
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 104ea5a..fded79b 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -33,6 +33,10 @@ impl WordApp {
+         if id == "file.rename" && self.services.host_save.is_some() {
+             return Err(tl!("The page that keeps this file names it: rename it there.").to_string());
+         }
++        // EASI: that page shares the file too, by its link, from the button and the palette alike.
++        if id == "file.share" && self.has_document() && easi_collab::share() {
++            return Ok(json!({"shared": true}));
++        }
+         // While Markdown Source is open, Undo and Redo work on its typing, as Ctrl+Z does there.
+         if matches!(id, "edit.undo" | "edit.redo") && self.session.md_source.is_some() {
+             return crate::md_source::undo(self, id == "edit.redo");
+diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
+index 813d239..b2b5162 100644
+--- a/crates/ui-egui/src/ribbon.rs
++++ b/crates/ui-egui/src/ribbon.rs
+@@ -219,8 +219,15 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
+                                 );
+                             }
+                             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, share));
+-                            if resp.on_hover_text(tl!("Export a copy to share (PDF, Word document)")).clicked() {
+-                                let _ = app.run("ui.backstage", json!({"value": true, "page": "export"}));
++                            // EASI: in a page that keeps the file, Share copies a link to it (`<app>:share`).
++                            let hosted = easi_collab::hosted();
++                            let tip = if hosted { tl!("Copy a link to this file") } else { tl!("Export a copy to share (PDF, Word document)") };
++                            if resp.on_hover_text(tip).clicked() {
++                                if hosted {
++                                    let _ = app.run("file.share", json!({}));
++                                } else {
++                                    let _ = app.run("ui.backstage", json!({"value": true, "page": "export"}));
++                                }
+                             }
+                             ui.add_space(6.0);
+                             let track = app.session.doc.settings.track_changes;
+diff --git a/crates/ui-egui/src/ribbon_fit.rs b/crates/ui-egui/src/ribbon_fit.rs
+index 3542486..4caf5ab 100644
+--- a/crates/ui-egui/src/ribbon_fit.rs
++++ b/crates/ui-egui/src/ribbon_fit.rs
+@@ -361,6 +361,24 @@ mod ui_tests {
+         }
+     }
+ 
++    /// EASI: in a page that keeps the file, Share asks it to copy the file's link; anywhere else it
++    /// opens the Export page.
++    #[test]
++    fn share_copies_a_link_only_inside_a_host_page() {
++        let mut h = harness(1440.0);
++        easi_collab::set_hosted(true);
++        click_shown(&h, "Share");
++        h.run_steps(3);
++        let _ = h.state_mut().run("file.share", json!({})); // the command palette
++        easi_collab::set_hosted(false);
++        assert_eq!(easi_collab::take_shares(), 2);
++        assert!(!h.state().ui.backstage, "no Export page");
++        click_shown(&h, "Share");
++        h.run_steps(3);
++        assert_eq!(easi_collab::take_shares(), 0);
++        assert!(h.state().ui.backstage, "no page to ask: Export, as upstream");
++    }
++
+     /// #1285: at 1440 pt the Home tab keeps its Styles gallery (trimmed) instead of folding it.
+     #[test]
+     fn home_at_1440_keeps_the_styles_gallery() {

@@ -1,0 +1,42 @@
+diff --git a/crates/ui-egui/src/exchange.rs b/crates/ui-egui/src/exchange.rs
+index 090bee9..8d46044 100644
+--- a/crates/ui-egui/src/exchange.rs
++++ b/crates/ui-egui/src/exchange.rs
+@@ -416,6 +416,21 @@ mod tests {
+         assert!(e.contains("not available yet"), "{e}");
+     }
+ 
++    #[test]
++    fn share_asks_the_page_that_keeps_the_drawing() {
++        let mut app = CadApp::new(Session::new(), Services::default());
++        easi_collab::set_hosted(true);
++        app.start("share"); // the toolbar's button
++        app.cmdline("SHARE"); // typed
++        let logged = app.session.log.iter().any(|l| format!("{l:?}").contains("not available yet"));
++        easi_collab::set_hosted(false);
++        assert_eq!(easi_collab::take_shares(), 2);
++        assert!(!logged, "it doesn't also say it can't");
++        app.start("share");
++        assert_eq!(easi_collab::take_shares(), 0, "no page to ask");
++        assert!(app.session.log.iter().any(|l| format!("{l:?}").contains("not available yet")));
++    }
++
+     type Done = Box<dyn FnOnce(Option<String>) + Send>;
+ 
+     /// An app whose host shows its dialogs without waiting (macOS, #1527): the dialogs asked
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 70bfa23..3ef81b6 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -442,6 +442,11 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
+         app.ui.dialog = Some("find".to_string());
+         return Some(Ok(Value::Null));
+     }
++    // EASI: a page that keeps the drawing shares it, by its link (`<app>:share`). Without one the
++    // engine's SHARE says there is nothing to share through.
++    if id == "share" && easi_collab::share() {
++        return Some(Ok(Value::Null));
++    }
+     let r = match id {
+         "ui.open" | "open" if no_path => app
+             .pick_then_open(Pick::Open, |app, p| {

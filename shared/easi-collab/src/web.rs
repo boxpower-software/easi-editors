@@ -1,7 +1,7 @@
 //! The host side, in the browser: `<app>:collab` messages from the same-origin parent page in;
-//! `<app>:collab-presence`, `-submit`, `-since`, `-applied`, `-held` and `-leave` out. Heard only from
-//! `?host=parent` framing (the parent window, this origin), as craft-web-host hears its own
-//! messages.
+//! `<app>:collab-presence`, `-submit`, `-since`, `-applied`, `-held` and `-leave`, and
+//! `<app>:share`, out. Heard only from `?host=parent` framing (the parent window, this origin), as
+//! craft-web-host hears its own messages.
 
 use std::cell::RefCell;
 
@@ -56,6 +56,7 @@ pub fn connect(app: &'static str, ctx: &egui::Context) {
     if window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
         on_message.forget();
         HOST.with(|host| *host.borrow_mut() = Some(Host { app, ctx: ctx.clone(), parent, origin }));
+        crate::set_hosted(true);
     }
 }
 
@@ -81,6 +82,17 @@ pub(crate) fn pump() {
         for (name, data) in &events {
             live.apply(name, data);
         }
+    });
+}
+
+/// Posts `<app>:share`: the person asked to share the file.
+pub(crate) fn post_share() {
+    HOST.with(|host| {
+        let host = host.borrow();
+        let Some(host) = host.as_ref() else { return };
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &"type".into(), &format!("{}:share", host.app).into());
+        let _ = host.parent.post_message(&message, &host.origin);
     });
 }
 

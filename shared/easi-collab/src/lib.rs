@@ -16,6 +16,8 @@
 //!   "space" being shown and a document → screen transform. It draws the others' cursors and
 //!   avatars and reports this person's pointer.
 //!
+//! Its Share control calls [`share`], which asks the page to copy a link to the file.
+//!
 //! Every app sends presence in the same shape: `{"cursor":[x,y]|null,"space":"…"}`. The cursor is
 //! in document units, and the space names what is on screen (CAD: model or a layout). Someone in
 //! another space is shown in the avatars but not on the canvas.
@@ -25,6 +27,8 @@ use std::collections::HashMap;
 
 mod edits;
 pub use edits::{Edit, Request};
+mod share;
+pub use share::{hosted, set_hosted, share, take_shares};
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};

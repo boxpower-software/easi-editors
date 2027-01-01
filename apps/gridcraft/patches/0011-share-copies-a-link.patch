@@ -1,0 +1,84 @@
+diff --git a/crates/ui-egui/src/ribbon/title_bar.rs b/crates/ui-egui/src/ribbon/title_bar.rs
+index e6de96f..4677bc7 100644
+--- a/crates/ui-egui/src/ribbon/title_bar.rs
++++ b/crates/ui-egui/src/ribbon/title_bar.rs
+@@ -129,19 +129,29 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
+                 if __k.clicked() {
+                     app.open_dialog("commandSearch", json!({}));
+                 }
+-                let share = small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true);
+-                egui::Popup::menu(&share).show(|ui| {
+-                    if ui.button("Export as PDF…").clicked() {
+-                        app.run_or_alert("file.exportPdf", json!({}));
++                // EASI: in a page that keeps the file, Share copies a link to it (`<app>:share`);
++                // File › Export still makes the copies this menu lists.
++                let hosted = easi_collab::hosted();
++                let tip = if hosted { "Share: copy a link to this file" } else { "Share: export or save a copy" };
++                let share = small_button(ui, Icon::Share, "Share", tip, !hosted);
++                if hosted {
++                    if share.clicked() {
++                        easi_collab::share();
+                     }
+-                    for (label, fmt) in
+-                        [("Save a Copy as Excel Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
+-                    {
+-                        if ui.button(label).clicked() {
+-                            app.open_dialog("saveCopy", json!({"format": fmt}));
++                } else {
++                    egui::Popup::menu(&share).show(|ui| {
++                        if ui.button("Export as PDF…").clicked() {
++                            app.run_or_alert("file.exportPdf", json!({}));
+                         }
+-                    }
+-                });
++                        for (label, fmt) in
++                            [("Save a Copy as Excel Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
++                        {
++                            if ui.button(label).clicked() {
++                                app.open_dialog("saveCopy", json!({"format": fmt}));
++                            }
++                        }
++                    });
++                }
+                 let __k = icon_button(ui, Icon::Comment, t.text_dim, "Comments", vec2(28.0, ch));
+                 control_keytip(app, ui, &__k, "comments");
+                 if __k.clicked() {
+@@ -394,3 +404,38 @@ mod title_bar_tests {
+         assert!(w <= 20.0, "a zero-width slot leaves at most the ellipsis: {w}");
+     }
+ }
++
++#[cfg(test)]
++mod share_tests {
++    use super::*;
++    use egui_kittest::kittest::Queryable;
++
++    /// EASI: in a page that keeps the file, Share asks it to copy the file's link; anywhere else
++    /// it lists the copies to save.
++    #[test]
++    fn share_copies_a_link_only_inside_a_host_page() {
++        let mut session = gridcraft_engine::Session::new();
++        session.new_workbook();
++        let app = SheetApp::new(session, Default::default());
++        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 400.0)).build_ui_state(
++            |ui, app: &mut SheetApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx); // the interface fonts
++                title_bar(app, ui);
++            },
++            app,
++        );
++        easi_collab::set_hosted(true);
++        h.run_steps(2);
++        h.get_by_label_contains("Share").click();
++        h.run_steps(3);
++        assert_eq!(easi_collab::take_shares(), 1);
++        assert!(h.query_by_label("Export as PDF…").is_none(), "no menu");
++        easi_collab::set_hosted(false);
++        h.run_steps(2);
++        h.get_by_label_contains("Share").click();
++        h.run_steps(3);
++        assert_eq!(easi_collab::take_shares(), 0);
++        assert!(h.query_by_label("Export as PDF…").is_some(), "no page to ask: the menu, as upstream");
++    }
++}
