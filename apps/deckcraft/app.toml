@@ -1,12 +1,12 @@
 # EASI Slides, from ArtCraft's DeckCraft.
 [upstream]
 repo = "storytold/deckcraft"
-tag = "v0.20.0"
+tag = "v0.21.0"
 
 [easi]
 name = "EASI Slides"
 slug = "easi-slides"
-build = 5
+build = 0
 
 [brand]
 keep = []
