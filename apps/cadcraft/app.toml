@@ -1,12 +1,12 @@
 # EASI CAD, from ArtCraft's CADCraft.
 [upstream]
 repo = "storytold/cadcraft"
-tag = "v0.21.0"
+tag = "v0.22.1"
 
 [easi]
 name = "EASI CAD"
 slug = "easi-cad"
-build = 5          # <upstream version>-easi.<build>; bump for each release of ours
+build = 0          # <upstream version>-easi.<build>; bump for each release of ours
 
 [brand]
 # Upstream's name stays only where it is data: written into drawings and read back.
